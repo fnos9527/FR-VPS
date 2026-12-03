@@ -383,41 +383,53 @@ jobs:
                       time.sleep(1)
                   return self.cf_ok()
 
-              def cf_visible(self):
-                  """验证框真的画出来了（iframe 有宽高）才算加载好"""
-                  return bool(self.js("""const f=[...document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, #cf-turnstile')]
-            .find(e=>{const b=e.getBoundingClientRect(); return b.width>30 && b.height>30;}); return !!f"""))
+              def cf_box(self):
+                  """找到验证框，滚到屏幕中间；返回它是否真的有宽高（已经画出来）"""
+                  return bool(self.js("""const f=[...document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, #cf-turnstile, [id*=turnstile], [class*=turnstile]')]
+            .find(e=>{const b=e.getBoundingClientRect(); return b.width>30 && b.height>30;});
+          if (!f) return false;
+          const b=f.getBoundingClientRect();
+          if (b.top < 0 || b.bottom > innerHeight) f.scrollIntoView({block:'center'});
+          return true"""))
 
               def solve_cf(self, tag):
-                  """先等验证框加载出来（最多 25 秒，期间自动通过也算），再等 15 秒看会不会自动打勾；不会就真鼠标点一次，再等 15 秒"""
+                  """验证框可能在屏幕下方或者还没加载：先滚到它、等它画出来（最多 40 秒）
+                  → 再等 20 秒看会不会自动打勾 → 不会就真鼠标点一次，等 20 秒 → 还不行再点一次，等 15 秒"""
                   if not self.has_cf():
                       return True
-                  end = time.time() + 25
-                  while time.time() < end and not self.cf_ok() and not self.cf_visible():
+                  end = time.time() + 40
+                  while time.time() < end and not self.cf_ok() and not self.cf_box():
                       time.sleep(1)
                   if self.cf_ok():
                       log(f"CF 自动通过（{tag}）")
                       return True
-                  if not self.cf_visible():
-                      log(f"CF 验证框 25 秒没画出来，再等 15 秒（{tag}）")
+                  if not self.cf_box():
+                      log(f"CF 验证框 40 秒没画出来，再等 20 秒（{tag}）")
                       self.shot(f"cf-{tag}-没加载")
-                      ok = self.wait_cf(15)
+                      ok = self.wait_cf(20)
                       log(f"CF {'自动通过' if ok else '一直没加载，放弃'}（{tag}）")
                       return ok
-                  time.sleep(2)            # 框刚出来，给它 2 秒渲染完
-                  if self.wait_cf(15):
+                  time.sleep(3)                      # 框刚出来，给它 3 秒渲染完
+                  self.shot(f"cf-{tag}-框已出现")
+                  if self.wait_cf(20):
                       log(f"CF 自动通过（{tag}）")
                       self.shot(f"cf-{tag}-自动通过")
                       return True
-                  log(f"CF 没自动打勾，鼠标点一次（{tag}）")
-                  try:
-                      self.cdp.gui_click_captcha()
-                  except Exception as e:
-                      log("鼠标点击出错：", str(e)[:120])
-                  ok = self.wait_cf(15)
-                  log(f"CF {'点击后通过' if ok else '未通过'}（{tag}）")
-                  self.shot(f"cf-{tag}-{'已通过' if ok else '未通过'}")
-                  return ok
+                  for n in (1, 2):
+                      self.cf_box()                  # 点之前再确认一次在屏幕里
+                      time.sleep(1)
+                      log(f"CF 没打勾，鼠标点第 {n} 次（{tag}）")
+                      try:
+                          self.cdp.gui_click_captcha()
+                      except Exception as e:
+                          log("鼠标点击出错：", str(e)[:120])
+                      if self.wait_cf(20 if n == 1 else 15):
+                          log(f"CF 点击后通过（{tag}）")
+                          self.shot(f"cf-{tag}-已通过")
+                          return True
+                  log(f"CF 未通过（{tag}）")
+                  self.shot(f"cf-{tag}-未通过")
+                  return False
 
               # ---------- 面板数据 ----------
               def state(self):
@@ -652,7 +664,7 @@ jobs:
                               self.shot(f"{tag}-CF未过")
                               return False
                           if r.get("enabled"):
-                              wend = time.time() + 15
+                              wend = time.time() + 30
                               while time.time() < wend and not self.enabled(s):
                                   time.sleep(1)
                           before = self.tabs()
