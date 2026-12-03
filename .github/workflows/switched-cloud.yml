@@ -251,7 +251,7 @@ jobs:
 
 
           def now8(fmt="%H:%M:%S"):
-              return (datetime.datetime.utcnow() + datetime.timedelta(hours=8)).strftime(fmt)
+              return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime(fmt)
 
 
           def log(*a):
@@ -543,31 +543,58 @@ jobs:
                   log(name + "：30 秒内没弹出新页面")
                   return False
 
-              def back_on_panel(self):
-                  """最后一步点完后，等任意标签页回到容器页（最多 STEP 秒）"""
-                  end = time.time() + STEP
-                  while time.time() < end:
-                      for t in self.tabs():
-                          try:
-                              if t is not self.main and PANEL_HOST in (getattr(getattr(t, "target", None), "url", "") or ""):
-                                  time.sleep(3)
-                                  return True
-                          except Exception:
-                              pass
-                      if PANEL_HOST in self.url():
-                          time.sleep(3)
-                          return True
-                      time.sleep(1)
+              def panel_tab_open(self):
+                  """有没有某个标签页（主页以外）回到了容器页"""
+                  for t in self.tabs():
+                      try:
+                          if t is not self.main and PANEL_HOST in (getattr(getattr(t, "target", None), "url", "") or ""):
+                              return True
+                      except Exception:
+                          pass
                   return False
+
+              def ad_key(self):
+                  """当前广告的标识：第几个广告 + 标题，用来判断广告有没有往下走"""
+                  return self.js(r"""
+          const t = document.body ? document.body.innerText : '';
+          const m = t.match(/\b(\d)\s*\/\s*(\d)\b/);
+          const h = t.match(/\n([^\n]{8,90})\n\s*1\s*\n?\s*View/);
+          return (m ? m[0] : '') + '|' + (h ? h[1] : '')""") or ""
+
+              def close_popups(self, keep):
+                  """关掉广告弹出的标签页（容器页和当前页不关）"""
+                  for t in self.tabs():
+                      if t is self.main or t is keep:
+                          continue
+                      try:
+                          if PANEL_HOST in (getattr(getattr(t, "target", None), "url", "") or ""):
+                              continue
+                          self.use(t)
+                          self.cdp.close_active_tab()
+                      except Exception:
+                          pass
+                  self.use(keep)
 
               # 状态机：看页面上出现哪个按钮就点哪个；连续 STEP 秒没进展就放弃
               def run_ad(self, rules, tag):
+                  ad = self.cdp.get_active_tab()
                   last = time.time()
-                  hard = time.time() + STEP * 8
+                  hard = time.time() + STEP * 10
                   last_name, last_at = "", 0
+                  learned = set()          # 已经点过 Learn more 的广告
+                  cur_key, key_at = "", time.time()
+                  final_at = 0
                   while time.time() < hard and time.time() - last < STEP:
-                      if PANEL_HOST in self.url():
+                      if self.panel_tab_open() or PANEL_HOST in self.url():
+                          log(f"{tag}：已回到容器页")
+                          time.sleep(3)
                           return True
+                      # 广告换到下一个 = 有进展
+                      k = self.ad_key()
+                      if k and k != "|" and k != cur_key:
+                          if cur_key:
+                              log(f"{tag} 广告进度：{k.split('|')[0]}")
+                          cur_key, key_at, last = k, time.time(), time.time()
                       txt = self.text()
                       acted = False
                       for r in rules:
@@ -575,15 +602,20 @@ jobs:
                               if re.search(r["wait"], txt, re.I):
                                   last = time.time()
                               continue
+                          if r.get("once_per_ad") and cur_key in learned:
+                              continue
+                          if r.get("after_ad") and time.time() - key_at < r["after_ad"]:
+                              continue
                           s = self.find(r["re"], r.get("sel", "button, a, [role=button], input[type=submit], input[type=button]"))
                           if not s:
                               continue
-                          if r["name"] == last_name and time.time() - last_at < 6:
+                          if r["name"] == last_name and time.time() - last_at < r.get("cooldown", 6):
                               acted = True
                               break
                           if r.get("cf") and not self.solve_cf(tag):
                               self.shot(f"{tag}-CF未过")
                               return False
+                          before = self.tabs()
                           try:
                               self.cdp.click(s, timeout=5)
                           except Exception:
@@ -594,14 +626,24 @@ jobs:
                           if r.get("then"):
                               time.sleep(1)
                               self.click(r["then"][0], r["then"][1], 5)
+                          if r.get("once_per_ad"):
+                              learned.add(cur_key)
+                              time.sleep(r.get("stay", 6))           # 广告页停留几秒再关
+                              self.close_popups(ad)
                           if r.get("final"):
-                              self.back_on_panel()
-                              return True
+                              final_at = time.time()
+                              time.sleep(2)
+                              new = [t for t in self.tabs() if all(t is not b for b in before)]
+                              if new and not self.panel_tab_open():
+                                  ad = new[-1]                       # 最后一步开了新页，跟到新页继续
+                                  self.use(ad)
                           break
                       if not acted and self.has_cf() and not self.cf_ok():
                           if not self.solve_cf(tag):
                               return False
                           last = time.time()
+                      if final_at and time.time() - final_at > STEP:
+                          break
                       time.sleep(1.5)
                   log(f"{tag}：卡住超过 {STEP} 秒，放弃本次")
                   self.shot(f"{tag}-卡住")
@@ -615,6 +657,7 @@ jobs:
                       res["note"] = "读不到次数"
                       return res
                   tries = 0
+                  self._fails = 0
                   while res["end"] < res["max"] and tries < (res["max"] - res["start"]) + 2 and time.time() < DEADLINE:
                       tries += 1
                       log(f"==== {label} 第 {tries} 次（今天 {res['end']}/{res['max']}）====")
@@ -624,13 +667,30 @@ jobs:
                       self.close_extras()
                       s = self.panel()
                       now = s and s[key]["done"]
+                      if now is not None and now <= res["end"]:
+                          time.sleep(5)                      # 积分可能晚几秒到账，再看一次
+                          s = self.panel() or s
+                          now = s and s[key]["done"]
                       if now is not None and now > res["end"]:
                           res["ok"] += now - res["end"]
                           res["end"] = now
                           log(f"{label} 成功，今天 {now}/{res['max']}")
                       else:
                           res["fail"] += 1
+                          fails_in_row = getattr(self, "_fails", 0) + 1
                           log(f"{label} 本次没加上")
+                          if s:
+                              st.update(s)
+                          if res["ok"] == 0:
+                              res["note"] = "第一次就没成功，跳过这条链"
+                              log(f"{label} 第一次没成功，不再继续")
+                              break
+                          if fails_in_row >= 2:
+                              res["note"] = "连续 2 次没成功，停止"
+                              break
+                          self._fails = fails_in_row
+                          continue
+                      self._fails = 0
                       if s:
                           st.update(s)
                   if time.time() >= DEADLINE and res["end"] < res["max"]:
@@ -640,6 +700,9 @@ jobs:
 
           LV_RULES = [
               {"re": r"^open here", "name": "Open here", "final": True},
+              # 看广告阶段（1/3、2/3、3/3）：每个广告先点一次 Learn more 停 6 秒关掉，再点 Skip Ad
+              {"re": r"^learn more$", "name": "Learn more", "once_per_ad": True, "stay": 6},
+              {"re": r"^skip( ad)?$", "name": "Skip Ad", "sel": "button, a, [role=button], span, div", "after_ad": 3, "cooldown": 4},
               {"re": r"^watch ads", "name": "Watch Ads", "sel": "button, a, label, li, span, div, [role=radio], [role=button]",
                "then": (r"^continue$", "Continue")},
               {"re": r"^continue$", "name": "Continue"},
@@ -715,24 +778,47 @@ jobs:
                       spent = 0
                       if ADD_TOKENS > 0 and (st["balance"] or 0) >= ADD_TOKENS:
                           rt0, h0, bal0 = st["runtime"], hours(st["runtime"]), st["balance"]
-                          DLG = "[role=dialog], [role=alertdialog], [aria-modal=true], dialog[open]"
                           if bot.click(r"^add runtime$", "Add runtime（页面）", 10):
-                              inp = ", ".join(x + " input" for x in DLG.split(", "))
-                              try:
-                                  sb.cdp.wait_for_element_visible(inp, timeout=STEP)
-                                  bot.fill(inp, str(ADD_TOKENS), "续期 Token 数")
-                                  bot.shot("续期弹窗")
-                                  if not bot.click(r"^add runtime$", "Add runtime（弹窗）", 10,
-                                                   ", ".join(x + " button" for x in DLG.split(", "))):
-                                      sb.cdp.press_keys(inp, "\n")
-                                  end = time.time() + STEP
-                                  while time.time() < end and bot.js(f"return !!document.querySelector({json.dumps(DLG)})"):
+                              # 弹窗不一定有 role=dialog：找可见输入框，往上找到同时含「Add runtime」按钮的容器
+                              mark, reclick = None, False
+                              end = time.time() + STEP
+                              while time.time() < end and not mark:
+                                  mark = bot.js(r"""
+          const vis = e => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0; };
+          const inp = [...document.querySelectorAll('input')].filter(e => vis(e) && !/hidden|checkbox|radio|search/.test(e.type));
+          for (const i of inp) {
+            let box = i.parentElement;
+            while (box && box !== document.body) {
+              const btn = [...box.querySelectorAll('button')].find(b => /^\s*add runtime\s*$/i.test(b.innerText) && vis(b));
+              if (btn) { i.setAttribute('data-hk', 'rt-input'); btn.setAttribute('data-hk', 'rt-btn'); return true; }
+              box = box.parentElement;
+            }
+          }
+          return false""")
+                                  if not mark:
                                       time.sleep(0.5)
-                                  if bot.js(f"return !!document.querySelector({json.dumps(DLG)})"):
+                                      if not reclick and time.time() > end - STEP + 10:
+                                          reclick = True
+                                          log("10 秒没看到续期弹窗，再点一次 Add runtime")
+                                          bot.click(r"^add runtime$", "Add runtime（页面，再点）", 5)
+                              if mark:
+                                  bot.shot("续期弹窗")
+                                  bot.fill('[data-hk="rt-input"]', str(ADD_TOKENS), "续期 Token 数")
+                                  time.sleep(0.5)
+                                  try:
+                                      sb.cdp.click('[data-hk="rt-btn"]', timeout=5)
+                                      log("点击：Add runtime（弹窗）")
+                                  except Exception:
+                                      sb.cdp.press_keys('[data-hk="rt-input"]', "\n")
+                                  end = time.time() + STEP
+                                  while time.time() < end and bot.js("return !!document.querySelector('[data-hk=\"rt-input\"]')"):
+                                      time.sleep(0.5)
+                                  if bot.js("return !!document.querySelector('[data-hk=\"rt-input\"]')"):
                                       warn.append("续期弹窗 30 秒没关")
                                       bot.shot("续期弹窗卡住")
-                              except Exception:
+                              else:
                                   warn.append("续期弹窗没出现")
+                                  bot.shot("续期弹窗没出现")
                           time.sleep(1.5)
                           s = bot.panel()
                           if s:
