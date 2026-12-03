@@ -431,20 +431,19 @@ jobs:
                   log(f"CF 验证框已加载，用了 {int(time.time() - t0)} 秒（{tag}）")
                   time.sleep(3)
                   self.shot(f"cf-{tag}-框已出现")
-                  if self.wait_cf(20):
+                  # 框里转圈「Verifying...」时 CF 正在自己判断，这时候点没用，多等一会儿
+                  if self.wait_cf(30):
                       log(f"CF 自动通过（{tag}）")
                       self.shot(f"cf-{tag}-自动通过")
                       return True
-                  for n in (1, 2):
-                      self.cf_box()
-                      time.sleep(1)
-                      log(f"CF 没打勾，鼠标点第 {n} 次（{tag}）")
-                      self.click_cf_box(n)
-                      if self.wait_cf(20 if n == 1 else 15):
-                          log(f"CF 点击后通过（{tag}）")
-                          self.shot(f"cf-{tag}-已通过")
-                          return True
-                      self.shot(f"cf-{tag}-点{n}次后")
+                  self.cf_box()
+                  time.sleep(1)
+                  log(f"CF 30 秒没自动通过，鼠标点一次（{tag}）")
+                  self.click_cf_box(1)
+                  if self.wait_cf(40):
+                      log(f"CF 点击后通过（{tag}）")
+                      self.shot(f"cf-{tag}-已通过")
+                      return True
                   log(f"CF 未通过（{tag}）")
                   self.shot(f"cf-{tag}-未通过")
                   return False
@@ -635,12 +634,12 @@ jobs:
               def run_ad(self, rules, tag):
                   ad = self.cdp.get_active_tab()
                   last = time.time()
-                  hard = time.time() + STEP * 10
+                  hard = time.time() + STEP * 14
                   last_name, last_at = "", 0
                   learned = set()          # 已经点过 Learn more 的广告
                   cur_key, key_at = "", time.time()
-                  final_at = 0
-                  while time.time() < hard and time.time() - last < STEP:
+                  final_at, grace, reloaded = 0, 0, False
+                  while time.time() < hard and (time.time() - last < STEP or time.time() < grace):
                       if self.panel_tab_open() or PANEL_HOST in self.url():
                           log(f"{tag}：已回到容器页")
                           time.sleep(3)
@@ -650,6 +649,8 @@ jobs:
                       if k and k != "|" and k != cur_key:
                           if cur_key:
                               log(f"{tag} 广告进度：{k.split('|')[0]}")
+                              self.close_popups(ad)                  # 换到下一个广告了，上一个广告页可以关
+                              grace = 0
                           cur_key, key_at, last = k, time.time(), time.time()
                       txt = self.text()
                       acted = False
@@ -665,7 +666,7 @@ jobs:
                               if re.search(r["wait"], txt, re.I):
                                   last = time.time()
                               continue
-                          if r.get("once_per_ad") and cur_key in learned:
+                          if r.get("once_per_ad") and (cur_key.split("|")[1] or cur_key) in learned:
                               continue
                           if r.get("after_ad") and time.time() - key_at < r["after_ad"]:
                               continue
@@ -680,7 +681,17 @@ jobs:
                               break
                           if r.get("cf") and not self.solve_cf(tag):
                               self.shot(f"{tag}-CF未过")
-                              return False
+                              if reloaded:
+                                  return False
+                              reloaded = True
+                              log(f"{tag}：CF 没过，刷新页面重试一次")
+                              try:
+                                  self.cdp.reload()
+                              except Exception:
+                                  self.js("location.reload(); return 1")
+                              time.sleep(5)
+                              last, acted = time.time(), True
+                              break
                           if r.get("enabled"):
                               wend = time.time() + 30
                               while time.time() < wend and not self.enabled(s):
@@ -697,9 +708,21 @@ jobs:
                               time.sleep(1)
                               self.click(r["then"][0], r["then"][1], 5)
                           if r.get("once_per_ad"):
-                              learned.add(cur_key)
-                              time.sleep(r.get("stay", 6))           # 广告页停留几秒再关
-                              self.close_popups(ad)
+                              learned.add(cur_key.split("|")[1] or cur_key)
+                              time.sleep(2)
+                              new = [t for t in self.tabs() if all(t is not b for b in before)]
+                              if new:
+                                  # 切到广告打开的新页面，停留一会儿（Linkvertise 要看到你真的去了广告页才算 Complete）
+                                  self.use(new[-1])
+                                  log(f"{tag} 在广告页停留 {r.get('stay', 15)} 秒")
+                                  for _ in range(r.get("stay", 15) // 3):
+                                      self.js("window.scrollBy(0, 300); return 1")
+                                      time.sleep(3)
+                                  self.use(ad)
+                              else:
+                                  time.sleep(r.get("stay", 15))
+                              grace = time.time() + 60               # 回来后最多再等 60 秒让 Complete 打勾、换下一个广告
+                              self.shot(f"{tag}-广告页回来")
                           if r.get("final"):
                               final_at = time.time()
                               time.sleep(2)
@@ -778,8 +801,8 @@ jobs:
               # 没有 Watch Ads、只给「Wait 59:31」时，一小时内过不去，直接跳过这条链（绝不点 2 Days Trial / Try for free）
               {"abort": r"\bWait\s+\d+:\d+", "unless": r"Watch Ads", "why": "Linkvertise 只给了「等 1 小时」选项，没有看广告，跳过"},
               {"re": r"^open here", "name": "Open here", "final": True},
-              # 看广告阶段（1/3、2/3、3/3）：每个广告先点一次 Learn more 停 6 秒关掉，再点 Skip Ad
-              {"re": r"^learn more$", "name": "Learn more", "once_per_ad": True, "stay": 6},
+              # 看广告阶段（1/3、2/3、3/3）：每个广告点一次 Learn more，切到广告页停 15 秒再回来，等 Complete 打勾换下一个；有 Skip Ad 就点
+              {"re": r"^learn more$", "name": "Learn more", "once_per_ad": True, "stay": 15},
               {"re": r"^skip( ad)?$", "name": "Skip Ad", "sel": "button, a, [role=button], span, div", "after_ad": 3, "cooldown": 4},
               {"re": r"^watch ads", "name": "Watch Ads", "sel": "button, a, label, li, span, div, [role=radio], [role=button]",
                "then": (r"^continue$", "Continue")},
