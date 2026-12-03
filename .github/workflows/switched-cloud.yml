@@ -302,11 +302,24 @@ jobs:
             }
             return null;
           }
+          // 鼠标点击：任何鼠标异常（如 'left' is not pressed）都吞掉，不让整个流程崩
           async function humanClick(p, x, y) {
-            await p.mouse.move(x - 40 - Math.random() * 30, y - 15 - Math.random() * 15);
-            await p.mouse.move(x, y, { steps: 10 });
-            await sleep(80 + Math.random() * 120);
-            await p.mouse.click(x, y, { delay: 60 + Math.random() * 60 });
+            for (let i = 0; i < 2; i++) {
+              try {
+                await p.mouse.up().catch(() => {});           // 清掉残留的按下状态
+                await p.mouse.move(x - 40 - Math.random() * 30, y - 15 - Math.random() * 15);
+                await p.mouse.move(x, y, { steps: 10 });
+                await sleep(80 + Math.random() * 120);
+                await p.mouse.down();
+                await sleep(60 + Math.random() * 60);
+                await p.mouse.up();
+                return true;
+              } catch (e) {
+                log('鼠标点击异常，重试：' + e.message);
+                await sleep(600);
+              }
+            }
+            return false;
           }
           async function clickEl(p, el) {
             try {
@@ -354,15 +367,22 @@ jobs:
             await humanClick(p, box.x + 30 + Math.random() * 6, box.y + box.h / 2 + Math.random() * 4 - 2);
             return true;
           }
-          // 先等自动打勾（代理 IP 好时），不行再鼠标点；总共最多 STEP
+          // puppeteer-real-browser 开了 turnstile:true，会自己去点 CF；
+          // 先等它（代理 IP 好时会直接自动打勾），15 秒还没过再自己点，最多 2 次、间隔 8 秒，
+          // 不在它验证中途乱点（乱点会变成 Verification failed）
+          let cfBusy = false;
           async function solveTurnstile(p, tag) {
             if (!(await hasTurnstile(p))) return true;
             const start = Date.now();
-            let clicks = 0;
+            let clicks = 0, lastClick = 0;
             while (Date.now() - start < STEP) {
-              if (await cfPassed(p)) { log(`CF 已通过（${tag}，${clicks ? '点击' : '自动'}）`); return true; }
-              if (Date.now() - start > 8000 && clicks < 4 && (Date.now() - start) / 5000 > clicks + 1) {
-                if (await clickTurnstile(p)) { clicks++; log(`CF 鼠标点击第 ${clicks} 次（${tag}）`); }
+              if (await cfPassed(p)) { log(`CF 已通过（${tag}，${clicks ? '鼠标点击后' : '自动'}）`); return true; }
+              const t = Date.now() - start;
+              if (t > 15000 && clicks < 2 && Date.now() - lastClick > 8000 && !cfBusy) {
+                cfBusy = true;
+                try { if (await clickTurnstile(p)) { clicks++; lastClick = Date.now(); log(`CF 兜底鼠标点击第 ${clicks} 次（${tag}）`); } }
+                catch (e) { log('CF 点击异常：' + e.message); }
+                finally { cfBusy = false; }
               }
               await sleep(1000);
             }
@@ -437,8 +457,9 @@ jobs:
               if (!user || !pass) { await shot(p, `login-${n}-no-form`); continue; }
               await user.click({ clickCount: 3 }); await user.type(USERNAME, { delay: 40 });
               await pass.click({ clickCount: 3 }); await pass.type(PASSWORD, { delay: 40 });
-              await solveTurnstile(p, `login${n}`);
+              const cfOk = await solveTurnstile(p, `login${n}`);
               await shot(p, `login-${n}-filled`);
+              if (!cfOk) { log('CF 没过，刷新登录页重来'); continue; }
               if (!(await clickText(p, /^sign in$/i, 'Sign in'))) await p.keyboard.press('Enter');
               const end = Date.now() + STEP;
               while (Date.now() < end) {
@@ -583,21 +604,34 @@ jobs:
             const report = [], warn = [];
             const now8 = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 16).replace('T', ' ');
             if (!USERNAME || !PASSWORD) { await tg('❌ switched.cloud：没配置 ZALERIS_USERNAME / ZALERIS_PASSWORD'); process.exit(1); }
-            const args = ['--window-size=1400,900', '--lang=en-US', '--no-first-run', '--disable-dev-shm-usage'];
-            if (IS_PROXY) args.push('--proxy-server=' + PROXY_URL);
-            log(IS_PROXY ? '浏览器走代理 ' + PROXY_URL : '浏览器直连');
-            const { browser, page } = await connect({
-              headless: false, turnstile: true, args, disableXvfb: false,
-              customConfig: {}, connectOption: { defaultViewport: { width: 1400, height: 900 } },
-            });
-            page.setDefaultTimeout(STEP); page.setDefaultNavigationTimeout(STEP);
-            browser.on('targetcreated', async t => {
-              try { const pg = await t.page(); if (pg) { pg.setDefaultTimeout(STEP); pg.setDefaultNavigationTimeout(STEP); } } catch (e) {}
-            });
+            let browser, page, useProxy = IS_PROXY, netNote = PROXY_NOTE;
+            async function launch(proxy) {
+              const args = ['--window-size=1400,900', '--lang=en-US', '--no-first-run', '--disable-dev-shm-usage'];
+              if (proxy) args.push('--proxy-server=' + PROXY_URL);
+              log(proxy ? '浏览器走代理 ' + PROXY_URL : '浏览器直连');
+              const r = await connect({
+                headless: false, turnstile: true, args, disableXvfb: false,
+                customConfig: {}, connectOption: { defaultViewport: null },
+              });
+              browser = r.browser; page = r.page;
+              page.setDefaultTimeout(STEP); page.setDefaultNavigationTimeout(STEP);
+              browser.on('targetcreated', async t => {
+                try { const pg = await t.page(); if (pg) { pg.setDefaultTimeout(STEP); pg.setDefaultNavigationTimeout(STEP); } } catch (e) {}
+              });
+            }
+            await launch(useProxy);
             let failed = false;
             try {
               // 1. 登录 + 进容器页
-              if (!(await login(page))) throw new Error('登录失败（3 次都没进去，可能 CF 没过或账号密码不对）');
+              let logged = await login(page);
+              if (!logged && useProxy && process.env.CF_DIRECT_RETRY !== 'false') {
+                log('代理下登录失败，改直连重开浏览器再试');
+                await within(browser.close(), 10000);
+                useProxy = false; netNote = '代理下 CF 没过，已改直连';
+                await launch(false);
+                logged = await login(page);
+              }
+              if (!logged) throw new Error('登录失败（CF 没过或账号密码不对，截图见 Artifacts）');
               let s0 = await openPanel(page);
               if (!s0) throw new Error('打不开 panel.switched.cloud/tokens');
               await shot(page, 'panel-start');
@@ -678,14 +712,14 @@ jobs:
                 `Cloud Tokens：${startTotal ?? '?'} → ${endTotal ?? '?'}` + (earned != null ? `，今天共获得 ${earned} 个` : '') + (spent ? `（续期已花 ${spent} 个）` : ''),
                 ...report,
                 `容器剩余：${fin.runtime || '?'}${fin.until ? `，到期 ${fin.until}` : ''}`,
-                `网络：${IS_PROXY ? '代理' : '直连'}${PROXY_NOTE ? `（${PROXY_NOTE}）` : ''}`,
+                `网络：${useProxy ? '代理' : '直连'}${netNote ? `（${netNote}）` : ''}`,
                 ...(warn.length ? ['注意：' + warn.join('；')] : []),
               ].join('\n'));
             } catch (e) {
               failed = true;
               await shot(page, 'error');
               await tg(`❌ switched.cloud 每日任务失败（${now8}）\n账号：${USERNAME}\n原因：${String(e.message || e).slice(0, 300)}\n`
-                + (report.length ? report.join('\n') + '\n' : '') + `网络：${IS_PROXY ? '代理' : '直连'}${PROXY_NOTE ? `（${PROXY_NOTE}）` : ''}`);
+                + (report.length ? report.join('\n') + '\n' : '') + `网络：${useProxy ? '代理' : '直连'}${netNote ? `（${netNote}）` : ''}`);
             } finally {
               await within(browser.close(), 10000);
             }
