@@ -384,49 +384,67 @@ jobs:
                   return self.cf_ok()
 
               def cf_box(self):
-                  """找到验证框，滚到屏幕中间；返回它是否真的有宽高（已经画出来）"""
+                  """找验证框外壳（真正的勾选框在 shadow DOM 里，查不到），滚到屏幕里并打标记"""
                   return bool(self.js("""const f=[...document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, #cf-turnstile, [id*=turnstile], [class*=turnstile]')]
             .find(e=>{const b=e.getBoundingClientRect(); return b.width>30 && b.height>30;});
           if (!f) return false;
+          f.setAttribute('data-hk','cfbox');
           const b=f.getBoundingClientRect();
           if (b.top < 0 || b.bottom > innerHeight) f.scrollIntoView({block:'center'});
           return true"""))
 
+              def spinning(self):
+                  """页面上还有转圈的加载图标 = 验证框还没画出来"""
+                  return bool(self.js("""return [...document.querySelectorAll('.spinner, [class*=spinner], [class*=spin], [class*=loading], [class*=loader]')]
+            .some(e=>{const b=e.getBoundingClientRect(); const s=getComputedStyle(e);
+              return b.width>0 && b.height>0 && s.display!=='none' && s.visibility!=='hidden' && parseFloat(s.opacity)>0.1;})"""))
+
+              def click_cf_box(self, n):
+                  """第 1 次用 SB 自带的点验证码；第 2 次按坐标点勾选框（外壳左边 30 像素、垂直居中）"""
+                  try:
+                      if n == 1:
+                          self.cdp.gui_click_captcha()
+                      else:
+                          r = self.cdp.get_gui_element_rect('[data-hk="cfbox"]')
+                          x, y = r["x"] + 30, r["y"] + r["height"] / 2
+                          log(f"按坐标点勾选框：({int(x)}, {int(y)})")
+                          self.cdp.gui_click_x_y(x, y)
+                  except Exception as e:
+                      log("鼠标点击出错：", str(e)[:150])
+
               def solve_cf(self, tag):
-                  """验证框可能在屏幕下方或者还没加载：先滚到它、等它画出来（最多 40 秒）
-                  → 再等 20 秒看会不会自动打勾 → 不会就真鼠标点一次，等 20 秒 → 还不行再点一次，等 15 秒"""
+                  """等验证框真画出来（外壳有大小 + 页面不再转圈，最多 90 秒）→ 再等 20 秒看会不会自动打勾
+                  → 不会就真鼠标点一次，等 20 秒 → 还不行按坐标再点一次，等 15 秒"""
                   if not self.has_cf():
                       return True
-                  end = time.time() + 40
-                  while time.time() < end and not self.cf_ok() and not self.cf_box():
+                  t0 = time.time()
+                  end = t0 + 90
+                  while time.time() < end and not self.cf_ok() and not (self.cf_box() and not self.spinning()):
                       time.sleep(1)
                   if self.cf_ok():
                       log(f"CF 自动通过（{tag}）")
                       return True
-                  if not self.cf_box():
-                      log(f"CF 验证框 40 秒没画出来，再等 20 秒（{tag}）")
+                  if not self.cf_box() or self.spinning():
+                      log(f"CF 验证框 90 秒没加载完，放弃（{tag}）")
                       self.shot(f"cf-{tag}-没加载")
-                      ok = self.wait_cf(20)
-                      log(f"CF {'自动通过' if ok else '一直没加载，放弃'}（{tag}）")
-                      return ok
-                  time.sleep(3)                      # 框刚出来，给它 3 秒渲染完
+                      return False
+                  log(f"CF 验证框已加载，用了 {int(time.time() - t0)} 秒（{tag}）")
+                  time.sleep(3)
                   self.shot(f"cf-{tag}-框已出现")
                   if self.wait_cf(20):
                       log(f"CF 自动通过（{tag}）")
                       self.shot(f"cf-{tag}-自动通过")
                       return True
                   for n in (1, 2):
-                      self.cf_box()                  # 点之前再确认一次在屏幕里
+                      self.cf_box()
                       time.sleep(1)
                       log(f"CF 没打勾，鼠标点第 {n} 次（{tag}）")
-                      try:
-                          self.cdp.gui_click_captcha()
-                      except Exception as e:
-                          log("鼠标点击出错：", str(e)[:120])
+                      self.click_cf_box(n)
                       if self.wait_cf(20 if n == 1 else 15):
                           log(f"CF 点击后通过（{tag}）")
                           self.shot(f"cf-{tag}-已通过")
                           return True
+                      self.shot(f"cf-{tag}-点{n}次后")
                   log(f"CF 未通过（{tag}）")
                   self.shot(f"cf-{tag}-未通过")
                   return False
