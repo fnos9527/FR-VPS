@@ -16,14 +16,16 @@ concurrency:
 jobs:
   earn:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 110
     env:
       SOCKS_PORT: "1080"
       STEP_TIMEOUT: "30"     # 每个动作卡住最多等几秒
       ADD_TOKENS: "1"        # 续期用几个 Token（1 个 = 1 天）
       LV_TIMES: "10"
       CUTY_TIMES: "2"
-      TOTAL_MINUTES: "45"    # 整个脚本最多跑多久，到点不再开新一轮广告
+      TOTAL_MINUTES: "90"    # 整个脚本最多跑多久，到点不再开新一轮广告（要比 timeout-minutes 小，留时间发 TG 报告）
+      CUTY_CF_SECONDS: "60"  # Cuty 的 CF 等待 + 点击最多几秒，过不了就跳过这次
+      CUTY_RUN_SECONDS: "180" # Cuty 每一次最多跑几秒
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -239,7 +241,10 @@ jobs:
           LV_MAX = int(os.environ.get("LV_TIMES", "10"))
           CUTY_MAX = int(os.environ.get("CUTY_TIMES", "2"))
           ADD_TOKENS = int(os.environ.get("ADD_TOKENS", "1"))
-          DEADLINE = time.time() + int(os.environ.get("TOTAL_MINUTES", "45")) * 60
+          DEADLINE = time.time() + int(os.environ.get("TOTAL_MINUTES", "80")) * 60
+          CUTY_CF_MAX = int(os.environ.get("CUTY_CF_SECONDS", "60"))     # Cuty 的 CF 等待 + 点击最多几秒，过不了就跳过
+          CUTY_RUN_MAX = int(os.environ.get("CUTY_RUN_SECONDS", "180"))  # Cuty 每一次最多跑几秒
+          CUTY_RESERVE = (CUTY_RUN_MAX + 60) * CUTY_MAX                  # 给 Cuty 留出的时间，Linkvertise 不能占用
 
           LOGIN_URL = "https://accounts.zaleris.com/login"
           PANEL_URL = "https://panel.switched.cloud/tokens"
@@ -412,12 +417,14 @@ jobs:
                   except Exception as e:
                       log("鼠标点击出错：", str(e)[:150])
 
-              def solve_cf(self, tag):
+              def solve_cf(self, tag, max_secs=None):
                   """等验证框真画出来（外壳有大小 + 页面不再转圈，最多 90 秒）→ 再等 20 秒看会不会自动打勾
                   → 不会就真鼠标点一次，等 20 秒 → 还不行按坐标再点一次，等 15 秒"""
                   if not self.has_cf():
                       return True
                   t0 = time.time()
+                  if max_secs:
+                      return self.solve_cf_quick(tag, max_secs)
                   end = t0 + 90
                   while time.time() < end and not self.cf_ok() and not (self.cf_box() and not self.spinning()):
                       time.sleep(1)
@@ -445,6 +452,32 @@ jobs:
                       self.shot(f"cf-{tag}-已通过")
                       return True
                   log(f"CF 未通过（{tag}）")
+                  self.shot(f"cf-{tag}-未通过")
+                  return False
+
+              def solve_cf_quick(self, tag, max_secs):
+                  """Cuty 用：从看到验证框开始总共最多 max_secs 秒（等加载 + 等自动通过 + 点一次），不行就放弃，不刷新"""
+                  end = time.time() + max_secs
+                  while time.time() < end and not self.cf_ok() and not (self.cf_box() and not self.spinning()):
+                      time.sleep(1)
+                  if self.cf_ok():
+                      log(f"CF 自动通过（{tag}）")
+                      return True
+                  if time.time() < end - 5:
+                      auto_end = min(end - 25, time.time() + 20)   # 先等最多 20 秒看会不会自动通过，留 25 秒给点击后
+                      while time.time() < auto_end:
+                          if self.cf_ok():
+                              log(f"CF 自动通过（{tag}）")
+                              return True
+                          time.sleep(1)
+                      if self.cf_box():
+                          log(f"CF 没自动通过，鼠标点一次（{tag}）")
+                          self.click_cf_box(1)
+                      if self.wait_cf(max(3, end - time.time())):
+                          log(f"CF 点击后通过（{tag}）")
+                          self.shot(f"cf-{tag}-已通过")
+                          return True
+                  log(f"CF {max_secs} 秒没过，放弃这次（{tag}）")
                   self.shot(f"cf-{tag}-未通过")
                   return False
 
@@ -631,10 +664,13 @@ jobs:
           return true"""))
 
               # 状态机：看页面上出现哪个按钮就点哪个；连续 STEP 秒没进展就放弃
-              def run_ad(self, rules, tag):
+              def run_ad(self, rules, tag, cf_max=None, run_max=None, deadline=None):
                   ad = self.cdp.get_active_tab()
                   last = time.time()
-                  hard = time.time() + STEP * 14
+                  hard = time.time() + (run_max or STEP * 14)
+                  if deadline:
+                      hard = min(hard, deadline)
+                  clicks = {}              # 每个按钮这次点了几次（用 max_clicks 限制）
                   last_name, last_at = "", 0
                   learned = {}             # 每个广告点了几次 Learn more
                   cur_key, key_at = "", time.time()
@@ -680,9 +716,13 @@ jobs:
                           if r.get("enabled") and not r.get("cf") and not self.enabled(s):
                               last, acted = time.time(), True       # 按钮还在加载（转圈），等它好了再点
                               break
-                          if r.get("cf") and not self.solve_cf(tag):
+                          if r.get("max_clicks") and clicks.get(r["name"], 0) >= r["max_clicks"]:
+                              log(f"{tag}：{r['name']} 已经点了 {r['max_clicks']} 次还没进展，放弃这次")
+                              self.shot(f"{tag}-卡住")
+                              return False
+                          if r.get("cf") and not self.solve_cf(tag, cf_max):
                               self.shot(f"{tag}-CF未过")
-                              if reloaded:
+                              if reloaded or cf_max:
                                   return False
                               reloaded = True
                               log(f"{tag}：CF 没过，刷新页面重试一次")
@@ -705,6 +745,7 @@ jobs:
                           log(f"{tag} 点击：{r['name']}")
                           self.shot(f"{tag}-{re.sub(r'[^A-Za-z]', '', r['name'])}")
                           last_name, last_at, last, acted = r["name"], time.time(), time.time(), True
+                          clicks[r["name"]] = clicks.get(r["name"], 0) + 1
                           if r.get("then"):
                               time.sleep(1)
                               self.click(r["then"][0], r["then"][1], 5)
@@ -734,17 +775,18 @@ jobs:
                                   self.use(ad)
                           break
                       if not acted and self.has_cf() and not self.cf_ok():
-                          if not self.solve_cf(tag):
+                          if not self.solve_cf(tag, cf_max):
                               return False
                           last = time.time()
                       if final_at and time.time() - final_at > STEP:
                           break
                       time.sleep(1.5)
-                  log(f"{tag}：卡住超过 {STEP} 秒，放弃本次")
+                  log(f"{tag}：{'这次最多 ' + str(run_max) + ' 秒，到时间了' if run_max and time.time() >= hard else '卡住超过 ' + str(STEP) + ' 秒'}，放弃本次")
                   self.shot(f"{tag}-卡住")
                   return False
 
-              def chain(self, key, label, btn, rules, max_times, st):
+              def chain(self, key, label, btn, rules, max_times, st, deadline=None, **ad_opts):
+                  deadline = deadline or DEADLINE
                   c = st[key]
                   res = {"label": label, "start": c["done"], "end": c["done"], "max": c["max"] or max_times,
                          "rate": c["rate"], "ok": 0, "fail": 0, "note": ""}
@@ -753,13 +795,13 @@ jobs:
                       return res
                   tries = 0
                   self._fails = 0
-                  while res["end"] < res["max"] and tries < (res["max"] - res["start"]) + 2 and time.time() < DEADLINE:
+                  while res["end"] < res["max"] and tries < (res["max"] - res["start"]) + 2 and time.time() < deadline:
                       tries += 1
                       log(f"==== {label} 第 {tries} 次（今天 {res['end']}/{res['max']}）====")
                       self.use(self.main)
                       self.abort_reason = ""
                       if self.open_earn(btn, "Earn with " + label):
-                          self.run_ad(rules, f"{key}{tries}")
+                          self.run_ad(rules, f"{key}{tries}", deadline=deadline, **ad_opts)
                       if self.abort_reason:
                           res["fail"] += 1
                           res["note"] = self.abort_reason
@@ -794,7 +836,7 @@ jobs:
                       self._fails = 0
                       if s:
                           st.update(s)
-                  if time.time() >= DEADLINE and res["end"] < res["max"]:
+                  if time.time() >= deadline and res["end"] < res["max"]:
                       res["note"] = "总时长到了，提前停止"
                   return res
 
@@ -814,7 +856,7 @@ jobs:
           CUTY_RULES = [
               {"re": r"^go\b", "name": "Go", "final": True},
               {"re": r"i am not a robot", "name": "I am not a robot", "cf": True, "enabled": True},
-              {"re": r"^continue$", "name": "Continue", "enabled": True},
+              {"re": r"^continue$", "name": "Continue", "enabled": True, "max_clicks": 4},
               {"wait": r"\d+\s*Seconds|Please wait"},
           ]
 
@@ -939,8 +981,10 @@ jobs:
                           report.append(f"容器续期：Token 不够 {ADD_TOKENS} 个，跳过")
 
                       # 3. Linkvertise  4. Cuty
-                      lv = bot.chain("lv", "Linkvertise", r"Earn with Linkvertise", LV_RULES, LV_MAX, st)
-                      cuty = bot.chain("cuty", "Cuty", r"Earn with Cuty", CUTY_RULES, CUTY_MAX, st)
+                      lv = bot.chain("lv", "Linkvertise", r"Earn with Linkvertise", LV_RULES, LV_MAX, st,
+                                     deadline=DEADLINE - CUTY_RESERVE)
+                      cuty = bot.chain("cuty", "Cuty", r"Earn with Cuty", CUTY_RULES, CUTY_MAX, st,
+                                       cf_max=CUTY_CF_MAX, run_max=CUTY_RUN_MAX)
 
                       fin = bot.panel() or st
                       bot.shot("panel-结束")
