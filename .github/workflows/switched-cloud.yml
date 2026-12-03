@@ -1,0 +1,724 @@
+name: switched.cloud 每日领币续期
+
+on:
+  schedule:
+    - cron: "0 2 * * *"      # 每天北京时间 10:00（GitHub 定时常会晚几分钟到几十分钟）
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write             # 用来删除旧的运行记录
+
+concurrency:
+  group: switched-cloud
+  cancel-in-progress: false
+
+jobs:
+  earn:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SOCKS_PORT: "1080"
+      STEP_TIMEOUT: "30"     # 每个动作卡住最多等几秒
+      ADD_TOKENS: "1"        # 续期用几个 Token（1 个 = 1 天）
+      LV_TIMES: "10"
+      CUTY_TIMES: "2"
+      TOTAL_MINUTES: "45"    # 整个脚本最多跑多久，到点不再开新一轮广告
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup optional VLESS node
+        env:
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+        run: |
+          if [ -z "$NODE_LINK" ]; then
+            echo "未配置 NODE_LINK，全程直连"
+            echo "IS_PROXY=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/proxy" && cd "$RUNNER_TEMP/proxy"
+          cat > vless2xray.py <<'PY'
+          # 把 VLESS 链接转换成 Xray 配置：本地 socks5 127.0.0.1:${SOCKS_PORT:-1080}
+          # 按 type 生成 tcpSettings / wsSettings / grpcSettings / httpSettings / httpupgradeSettings / xhttpSettings / kcpSettings
+          import os, sys, json, base64, re
+          from urllib.parse import urlsplit, parse_qs, unquote
+
+          def pick_link(raw):
+              raw = raw.strip().strip('"').strip("'")
+              if "vless://" not in raw.lower():
+                  try:  # 兼容整段 base64（订阅内容 / 编码过的链接）
+                      dec = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "ignore")
+                      if "vless://" in dec:
+                          raw = dec
+                  except Exception:
+                      pass
+              m = re.search(r"vless://\S+", raw, re.I)  # 多行时取第一条
+              if not m:
+                  sys.exit("NODE_LINK 不是 vless:// 链接")
+              return m.group(0)
+
+          def first(q, *keys, default=""):
+              for k in keys:
+                  if q.get(k) and q[k][0] != "":
+                      return unquote(q[k][0])
+              return default
+
+          def build(link, port):
+              u = urlsplit(link)
+              if "@" not in u.netloc:
+                  sys.exit("链接缺少 uuid@host")
+              uuid = unquote(u.netloc.rsplit("@", 1)[0])
+              host, sport = u.hostname, u.port or 443
+              q = parse_qs(u.query, keep_blank_values=True)
+              net = first(q, "type", "net", default="tcp").lower()
+              sec = first(q, "security", default="none").lower()
+              sni = first(q, "sni", "peer", "serverName")
+              hhost = first(q, "host")
+              path = first(q, "path", default="/")
+              fp = first(q, "fp", "fingerprint")
+              alpn = [a for a in first(q, "alpn").split(",") if a]
+              flow = first(q, "flow")
+              htype = first(q, "headerType", default="none")
+              insecure = first(q, "allowInsecure", "insecure", "allow_insecure") in ("1", "true", "True")
+
+              user = {"id": uuid, "encryption": first(q, "encryption", default="none")}
+              if flow:
+                  user["flow"] = flow
+              ss = {"network": net}
+
+              if net in ("tcp", "raw"):
+                  ss["network"] = "tcp"
+                  if htype == "http":
+                      ss["tcpSettings"] = {"header": {"type": "http", "request": {
+                          "path": [p for p in path.split(",") if p] or ["/"],
+                          "headers": {"Host": [h for h in hhost.split(",") if h] or [host]}}}}
+                  else:
+                      ss["tcpSettings"] = {"header": {"type": "none"}}
+              elif net in ("ws", "websocket"):
+                  ss["network"] = "ws"
+                  ss["wsSettings"] = {"path": path}
+                  if hhost:
+                      ss["wsSettings"]["host"] = hhost
+              elif net == "grpc":
+                  ss["grpcSettings"] = {"serviceName": first(q, "serviceName", "service_name", "path", default=""),
+                                        "multiMode": first(q, "mode") == "multi"}
+                  if first(q, "authority"):
+                      ss["grpcSettings"]["authority"] = first(q, "authority")
+              elif net in ("http", "h2"):
+                  ss["network"] = "http"
+                  ss["httpSettings"] = {"path": path}
+                  if hhost:
+                      ss["httpSettings"]["host"] = [h for h in hhost.split(",") if h]
+              elif net == "httpupgrade":
+                  ss["httpupgradeSettings"] = {"path": path}
+                  if hhost:
+                      ss["httpupgradeSettings"]["host"] = hhost
+              elif net in ("xhttp", "splithttp"):
+                  ss["network"] = "xhttp"
+                  ss["xhttpSettings"] = {"path": path, "mode": first(q, "mode", default="auto")}
+                  if hhost:
+                      ss["xhttpSettings"]["host"] = hhost
+                  extra = first(q, "extra")
+                  if extra:
+                      try:
+                          ss["xhttpSettings"]["extra"] = json.loads(extra)
+                      except Exception:
+                          pass
+              elif net in ("kcp", "mkcp"):
+                  ss["network"] = "kcp"
+                  ss["kcpSettings"] = {"header": {"type": htype}}
+                  if first(q, "seed"):
+                      ss["kcpSettings"]["seed"] = first(q, "seed")
+              else:
+                  sys.exit(f"不支持的传输类型 {net}")
+
+              if sec in ("tls", "xtls"):
+                  ss["security"] = "tls"
+                  t = {"serverName": sni or hhost or host, "allowInsecure": insecure}
+                  if fp:
+                      t["fingerprint"] = fp
+                  if alpn:
+                      t["alpn"] = alpn
+                  ss["tlsSettings"] = t
+              elif sec == "reality":
+                  ss["security"] = "reality"
+                  ss["realitySettings"] = {"serverName": sni or host, "fingerprint": fp or "chrome",
+                                           "publicKey": first(q, "pbk", "publicKey"),
+                                           "shortId": first(q, "sid", "shortId"),
+                                           "spiderX": first(q, "spx", "spiderX", default="/")}
+              else:
+                  ss["security"] = "none"
+
+              return {
+                  "log": {"loglevel": "warning"},
+                  "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": port, "protocol": "socks",
+                                "settings": {"auth": "noauth", "udp": True}}],
+                  "outbounds": [
+                      {"tag": "proxy", "protocol": "vless",
+                       "settings": {"vnext": [{"address": host, "port": sport, "users": [user]}]},
+                       "streamSettings": ss},
+                      {"tag": "direct", "protocol": "freedom"},
+                  ],
+              }
+
+          if __name__ == "__main__":
+              cfg = build(pick_link(os.environ["NODE_LINK"]), int(os.environ.get("SOCKS_PORT", "1080")))
+              json.dump(cfg, open(sys.argv[1] if len(sys.argv) > 1 else "xray.json", "w"), indent=2, ensure_ascii=False)
+              o = cfg["outbounds"][0]
+              print(f"节点: {o['settings']['vnext'][0]['address']}:{o['settings']['vnext'][0]['port']}  "
+                    f"传输: {o['streamSettings']['network']}  加密: {o['streamSettings']['security']}")
+              open("net.txt", "w").write(o["streamSettings"]["network"])
+          PY
+          if ! python vless2xray.py config.json; then
+            echo "IS_PROXY=false" >> "$GITHUB_ENV"
+            echo "PROXY_NOTE=节点链接无法解析，已改直连" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          get_xray() {
+            rm -rf xray && curl -fsSL -o xray.zip "$1" && unzip -oq xray.zip xray && chmod +x xray
+          }
+          get_xray https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          ./xray version | head -1
+          # 新版 Xray 去掉了 h2（httpSettings），这种节点自动换旧版
+          if ! ./xray run -test -c config.json >/dev/null 2>&1; then
+            echo "最新版 Xray 不认这个配置，改用 v1.8.24"
+            get_xray https://github.com/XTLS/Xray-core/releases/download/v1.8.24/Xray-linux-64.zip
+          fi
+          if ! ./xray run -test -c config.json; then
+            echo "IS_PROXY=false" >> "$GITHUB_ENV"
+            echo "PROXY_NOTE=Xray 配置无效，已改直连" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          nohup ./xray run -c config.json > xray.log 2>&1 &
+          OK=false
+          for i in $(seq 1 15); do
+            sleep 1
+            IP=$(curl -fsS -m 8 --socks5-hostname 127.0.0.1:$SOCKS_PORT https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep '^ip=' | cut -d= -f2) || true
+            [ -n "$IP" ] && OK=true && break
+          done
+          if $OK; then
+            echo "代理可用，出口 IP: $IP"
+            echo "IS_PROXY=true" >> "$GITHUB_ENV"
+            echo "PROXY_URL=socks5://127.0.0.1:$SOCKS_PORT" >> "$GITHUB_ENV"
+          else
+            echo "代理连不通，改直连"; cat xray.log
+            pkill -9 -f "xray run" || true
+            echo "IS_PROXY=false" >> "$GITHUB_ENV"
+            echo "PROXY_NOTE=节点连不通，已改直连" >> "$GITHUB_ENV"
+          fi
+
+      - name: 安装浏览器环境
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb > /dev/null
+          mkdir -p bot && cd bot
+          npm init -y > /dev/null
+          npm i --no-audit --no-fund puppeteer-real-browser@latest
+          which google-chrome || npx -y @puppeteer/browsers install chrome@stable
+
+      - name: 签到 / 续期 / 看广告
+        env:
+          ZALERIS_USERNAME: ${{ secrets.ZALERIS_USERNAME }}
+          ZALERIS_PASSWORD: ${{ secrets.ZALERIS_PASSWORD }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        working-directory: bot
+        run: |
+          cat > earn.js <<'JS'
+          // switched.cloud 每日领 Cloud Tokens + 续期 + 看广告（puppeteer-real-browser）
+          const { connect } = require('puppeteer-real-browser');
+          const fs = require('fs');
+
+          const USERNAME = process.env.ZALERIS_USERNAME || '';
+          const PASSWORD = process.env.ZALERIS_PASSWORD || '';
+          const TG_TOKEN = process.env.TG_BOT_TOKEN || '';
+          const TG_CHAT = process.env.TG_CHAT_ID || '';
+          const IS_PROXY = process.env.IS_PROXY === 'true';
+          const PROXY_URL = process.env.PROXY_URL || 'socks5://127.0.0.1:1080';
+          const PROXY_NOTE = process.env.PROXY_NOTE || '';
+          const STEP = (+process.env.STEP_TIMEOUT || 30) * 1000;         // 每个动作最多等多久
+          const LV_MAX = +process.env.LV_TIMES || 10;                     // Linkvertise 每天次数
+          const CUTY_MAX = +process.env.CUTY_TIMES || 2;                  // Cuty 每天次数
+          const ADD_TOKENS = +process.env.ADD_TOKENS || 1;                // 续期用几个 Token（1 个 = 1 天）
+          const DEADLINE = Date.now() + (+process.env.TOTAL_MINUTES || 45) * 60000;
+
+          const LOGIN_URL = 'https://accounts.zaleris.com/login';
+          const PANEL_URL = 'https://panel.switched.cloud/tokens';
+
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const log = (...a) => console.log(new Date(Date.now() + 8 * 3600e3).toISOString().slice(11, 19), ...a);
+          let shotN = 0;
+          async function shot(p, name) {
+            try {
+              fs.mkdirSync('shots', { recursive: true });
+              await p.screenshot({ path: `shots/${String(++shotN).padStart(3, '0')}-${name}.png` });
+            } catch (e) {}
+          }
+          async function tg(text) {
+            console.log('\n' + text);
+            if (!TG_TOKEN || !TG_CHAT) return;
+            try {
+              await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ chat_id: TG_CHAT, text, disable_web_page_preview: true }),
+              });
+            } catch (e) { console.log('TG 发送失败:', e.message); }
+          }
+          // 有超时的包装：卡住最多等 ms 就继续
+          const within = (promise, ms = STEP) => Promise.race([promise, sleep(ms).then(() => null)]).catch(() => null);
+
+          // ---------- 找元素 / 点击 ----------
+          const CLICKABLE = 'button, a, [role=button], input[type=submit], input[type=button]';
+          async function findByText(p, re, sel = CLICKABLE) {
+            const h = await p.evaluateHandle((sel, src, flags) => {
+              const r = new RegExp(src, flags);
+              const els = [...document.querySelectorAll(sel)].filter(e => {
+                const t = (e.innerText || e.value || e.textContent || '').replace(/\s+/g, ' ').trim();
+                if (!r.test(t)) return false;
+                if (e.disabled || e.getAttribute('aria-disabled') === 'true') return false;
+                const b = e.getBoundingClientRect(), s = getComputedStyle(e);
+                return b.width > 0 && b.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.pointerEvents !== 'none';
+              });
+              els.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+              return els[0] || null;
+            }, sel, re.source, re.flags).catch(() => null);
+            if (!h) return null;
+            const el = h.asElement();
+            if (!el) { await h.dispose().catch(() => {}); return null; }
+            return el;
+          }
+          async function waitText(p, re, timeout = STEP, sel) {
+            const end = Date.now() + timeout;
+            while (Date.now() < end) {
+              const el = await findByText(p, re, sel);
+              if (el) return el;
+              await sleep(500);
+            }
+            return null;
+          }
+          async function humanClick(p, x, y) {
+            await p.mouse.move(x - 40 - Math.random() * 30, y - 15 - Math.random() * 15);
+            await p.mouse.move(x, y, { steps: 10 });
+            await sleep(80 + Math.random() * 120);
+            await p.mouse.click(x, y, { delay: 60 + Math.random() * 60 });
+          }
+          async function clickEl(p, el) {
+            try {
+              await el.evaluate(e => e.scrollIntoView({ block: 'center' }));
+              await sleep(300);
+              const b = await el.boundingBox();
+              if (b) { await humanClick(p, b.x + b.width / 2, b.y + b.height / 2); return true; }
+            } catch (e) {}
+            try { await el.evaluate(e => e.click()); return true; } catch (e) { return false; }
+          }
+          async function clickText(p, re, name, timeout = STEP, sel) {
+            const el = await waitText(p, re, timeout, sel);
+            if (!el) { log('没找到：' + name); return false; }
+            await clickEl(p, el);
+            log('点击：' + name);
+            return true;
+          }
+          const bodyText = p => p.evaluate(() => document.body ? document.body.innerText : '').catch(() => '');
+
+          // ---------- Cloudflare Turnstile ----------
+          const hasTurnstile = p => p.evaluate(() => !!document.querySelector(
+            'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile')).catch(() => false);
+          const cfPassed = p => p.evaluate(() => {
+            const i = document.querySelector('input[name="cf-turnstile-response"]');
+            return !!(i && i.value && i.value.length > 10);
+          }).catch(() => false);
+          async function clickTurnstile(p) {
+            const box = await p.evaluate(() => {
+              let b = null;
+              const f = [...document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]')]
+                .map(e => e.getBoundingClientRect()).find(r => r.width > 100);
+              if (f) b = f;
+              if (!b) {
+                const inp = document.querySelector('input[name="cf-turnstile-response"]');
+                let el = inp && inp.parentElement;
+                while (el && el.getBoundingClientRect().width < 100) el = el.parentElement;
+                if (el) b = el.getBoundingClientRect();
+              }
+              if (!b) { const c = document.querySelector('.cf-turnstile'); if (c) b = c.getBoundingClientRect(); }
+              if (b && (b.top < 0 || b.bottom > innerHeight)) { scrollBy(0, b.top - innerHeight / 2); return 'scrolled'; }
+              return b ? { x: b.x, y: b.y, w: b.width, h: b.height } : null;
+            }).catch(() => null);
+            if (box === 'scrolled') { await sleep(500); return clickTurnstile(p); }
+            if (!box) return false;
+            await humanClick(p, box.x + 30 + Math.random() * 6, box.y + box.h / 2 + Math.random() * 4 - 2);
+            return true;
+          }
+          // 先等自动打勾（代理 IP 好时），不行再鼠标点；总共最多 STEP
+          async function solveTurnstile(p, tag) {
+            if (!(await hasTurnstile(p))) return true;
+            const start = Date.now();
+            let clicks = 0;
+            while (Date.now() - start < STEP) {
+              if (await cfPassed(p)) { log(`CF 已通过（${tag}，${clicks ? '点击' : '自动'}）`); return true; }
+              if (Date.now() - start > 8000 && clicks < 4 && (Date.now() - start) / 5000 > clicks + 1) {
+                if (await clickTurnstile(p)) { clicks++; log(`CF 鼠标点击第 ${clicks} 次（${tag}）`); }
+              }
+              await sleep(1000);
+            }
+            const ok = await cfPassed(p);
+            log(`CF ${ok ? '已通过' : '未通过'}（${tag}）`);
+            await shot(p, `cf-${tag}-${ok ? '已通过' : '未通过'}`);
+            return ok;
+          }
+
+          // ---------- 面板数据 ----------
+          async function readState(p) {
+            return p.evaluate(() => {
+              const t = document.body.innerText;
+              const num = s => (s == null ? null : parseFloat(String(s).replace(/,/g, '')));
+              const m = re => { const r = t.match(re); return r ? r : null; };
+              const chain = name => {
+                const r = m(new RegExp(name + '[\\s\\S]{0,200}?(\\d+)\\s*of\\s*(\\d+)\\s*today', 'i'));
+                const rate = m(new RegExp(name + '\\s*\\n?\\s*Pays\\s*([\\d.]+)', 'i'));
+                return { done: r ? +r[1] : null, max: r ? +r[2] : null, rate: rate ? num(rate[1]) : null };
+              };
+              const bal = m(/Balance\s*\n?\s*([\d.,]+)\s*Cloud Tokens?/i) || m(/([\d.,]+)\s*Cloud Tokens?/i);
+              const frac = m(/([\d.]+)\s*of a Cloud Token saved/i);
+              const streak = m(/Daily streak\s*\n?\s*(Day\s*\d+[^\n]*)/i);
+              const runtime = m(/Runtime\s*\n?\s*((?:\d+\s*(?:days?|hours?|minutes?)\s*)+)/i);
+              const until = m(/lasts until\s*([^.\n]+)/i);
+              const claimBtn = [...document.querySelectorAll('button')].find(b => /Claim today/i.test(b.innerText));
+              return {
+                balance: bal ? num(bal[1]) : null,
+                frac: frac ? num(frac[1]) : 0,
+                streak: streak ? streak[1].trim() : '',
+                runtime: runtime ? runtime[1].trim() : '',
+                until: until ? until[1].trim() : '',
+                canClaim: !!(claimBtn && !claimBtn.disabled),
+                lv: chain('Linkvertise'),
+                cuty: chain('Cuty'),
+              };
+            }).catch(() => null);
+          }
+          const total = s => (s && s.balance != null ? +(s.balance + (s.frac || 0)).toFixed(2) : null);
+          function runtimeHours(s) {
+            if (!s) return null;
+            const d = s.match(/(\d+)\s*day/i), h = s.match(/(\d+)\s*hour/i), mi = s.match(/(\d+)\s*min/i);
+            if (!d && !h && !mi) return null;
+            return (d ? +d[1] * 24 : 0) + (h ? +h[1] : 0) + (mi ? +mi[1] / 60 : 0);
+          }
+          async function gotoPanel(p) {
+            await within(p.goto(PANEL_URL, { waitUntil: 'domcontentloaded', timeout: STEP }), STEP + 2000);
+            for (let i = 0; i < STEP / 1000; i++) {
+              const s = await readState(p);
+              if (s && s.balance != null && s.lv.done != null) return s;
+              await sleep(1000);
+            }
+            return readState(p);
+          }
+          async function grabToast(p) {
+            return p.evaluate(() => [...document.querySelectorAll(
+              '[data-sonner-toast], [role=status], [role=alert], .toast, .Toastify__toast, [class*="toast"], [class*="notification"]')]
+              .map(e => e.innerText.trim()).filter(Boolean).join(' | ').slice(0, 200)).catch(() => '');
+          }
+
+          // ---------- 登录 ----------
+          async function login(p) {
+            for (let n = 1; n <= 3; n++) {
+              log(`登录第 ${n} 次`);
+              await within(p.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: STEP }), STEP + 2000);
+              await sleep(2000);
+              if (!/zaleris\.com\/login/.test(p.url())) { log('已是登录状态：' + p.url()); return true; }
+              const user = await within(p.waitForSelector(
+                'input[name=username], input#username, input[autocomplete=username], input[type=email], input[type=text]',
+                { visible: true, timeout: STEP }));
+              const pass = await within(p.waitForSelector('input[type=password]', { visible: true, timeout: STEP }));
+              if (!user || !pass) { await shot(p, `login-${n}-no-form`); continue; }
+              await user.click({ clickCount: 3 }); await user.type(USERNAME, { delay: 40 });
+              await pass.click({ clickCount: 3 }); await pass.type(PASSWORD, { delay: 40 });
+              await solveTurnstile(p, `login${n}`);
+              await shot(p, `login-${n}-filled`);
+              if (!(await clickText(p, /^sign in$/i, 'Sign in'))) await p.keyboard.press('Enter');
+              const end = Date.now() + STEP;
+              while (Date.now() < end) {
+                if (!/zaleris\.com\/login/.test(p.url())) { log('登录成功：' + p.url()); return true; }
+                await sleep(1000);
+              }
+              log('登录未跳转，提示：' + (await grabToast(p) || '无'));
+              await shot(p, `login-${n}-fail`);
+            }
+            return false;
+          }
+          async function openPanel(p) {
+            for (let n = 1; n <= 3; n++) {
+              await within(p.goto(PANEL_URL, { waitUntil: 'domcontentloaded', timeout: STEP }), STEP + 2000);
+              const end = Date.now() + STEP;
+              while (Date.now() < end) {
+                const url = p.url();
+                if (/panel\.switched\.cloud/.test(url)) {
+                  const s = await readState(p);
+                  if (s && s.balance != null) return s;
+                } else if (/zaleris\.com/.test(url)) {
+                  // 单点登录授权页：点继续 / 授权
+                  const btn = await findByText(p, /^(continue|authorize|allow|accept|sign in with zaleris|log ?in)/i);
+                  if (btn) { await clickEl(p, btn); log('授权页点击继续'); await sleep(3000); }
+                  if (/\/login/.test(url)) await login(p);
+                } else {
+                  const btn = await findByText(p, /zaleris|sign in|log ?in/i);
+                  if (btn) { await clickEl(p, btn); await sleep(3000); }
+                }
+                await sleep(1000);
+              }
+              await shot(p, `panel-${n}-fail`);
+            }
+            return null;
+          }
+
+          // ---------- 广告页 ----------
+          async function closeExtras(browser, main) {
+            for (const pg of await browser.pages()) if (pg !== main) await within(pg.close(), 5000);
+            await within(main.bringToFront(), 5000);
+          }
+          // 点 Earn 按钮，返回弹出的新页面（不管网址）；没有新页面但本页跳走了就用本页
+          async function openEarn(browser, main, re, name) {
+            const before = new Set(await browser.pages());
+            if (!(await clickText(main, re, name, 10000))) return null;
+            const end = Date.now() + STEP;
+            while (Date.now() < end) {
+              const np = (await browser.pages()).filter(x => !before.has(x));
+              if (np.length) { const ad = np[np.length - 1]; await within(ad.bringToFront(), 5000); return ad; }
+              if (!/panel\.switched\.cloud/.test(main.url())) return main;
+              await sleep(500);
+            }
+            log(name + '：30 秒内没弹出新页面');
+            return null;
+          }
+          // 点了最后一步后，等回到容器页面（新开的或当前页）
+          async function waitBack(browser, ad, main) {
+            const end = Date.now() + STEP;
+            while (Date.now() < end) {
+              for (const pg of await browser.pages()) {
+                if (pg !== main && /panel\.switched\.cloud/.test(pg.url())) { await sleep(3000); return true; }
+              }
+              await sleep(1000);
+            }
+            return false;
+          }
+          // 通用状态机：按页面上出现的按钮往下走；连续 STEP 没有进展就放弃
+          async function runAd(browser, ad, main, rules, tag) {
+            let last = Date.now(), lastName = '', lastAt = 0, finished = false;
+            const hard = Date.now() + STEP * 8;
+            while (Date.now() < hard && Date.now() - last < STEP) {
+              // 回到面板就算结束
+              if (ad !== main && /panel\.switched\.cloud/.test(ad.url())) { finished = true; break; }
+              // 关掉广告弹出的其它标签页
+              for (const pg of await browser.pages()) {
+                if (pg !== main && pg !== ad && !/panel\.switched\.cloud/.test(pg.url())) await within(pg.close(), 3000);
+              }
+              await within(ad.bringToFront(), 3000);
+              let acted = false;
+              for (const r of rules) {
+                if (r.wait) { // 倒计时中：算作有进展
+                  const t = await bodyText(ad);
+                  if (r.wait.test(t)) { last = Date.now(); }
+                  continue;
+                }
+                const el = await findByText(ad, r.re, r.sel);
+                if (!el) continue;
+                if (r.name === lastName && Date.now() - lastAt < (r.cooldown || 5000)) { acted = true; break; }
+                if (r.cf) await solveTurnstile(ad, tag + '-' + r.name.replace(/\W+/g, ''));
+                await clickEl(ad, el);
+                log(`${tag} 点击：${r.name}`);
+                await shot(ad, `${tag}-${r.name.replace(/\W+/g, '')}`);
+                lastName = r.name; lastAt = Date.now(); last = Date.now(); acted = true;
+                if (r.then) { await sleep(800); await clickText(ad, r.then.re, r.then.name, 5000); }
+                if (r.final) { finished = await waitBack(browser, ad, main) || true; return finished; }
+                break;
+              }
+              if (!acted && (await hasTurnstile(ad)) && !(await cfPassed(ad))) {
+                await solveTurnstile(ad, tag + '-cf'); last = Date.now();
+              }
+              await sleep(1500);
+            }
+            if (!finished) { log(`${tag}：卡住超过 ${STEP / 1000} 秒，放弃本次`); await shot(ad, `${tag}-卡住`); }
+            return finished;
+          }
+          const LV_RULES = [
+            { re: /^open here/i, name: 'Open here', final: true },
+            { re: /^watch ads/i, name: 'Watch Ads', sel: 'button, a, label, li, span, div, [role=radio], [role=button]',
+              then: { re: /^continue$/i, name: 'Continue' } },
+            { re: /^continue$/i, name: 'Continue' },
+            { re: /^get access$/i, name: 'Get access' },
+          ];
+          const CUTY_RULES = [
+            { re: /^go\b/i, name: 'Go', final: true },
+            { re: /i am not a robot/i, name: 'I am not a robot', cf: true },
+            { re: /^continue$/i, name: 'Continue' },
+            { wait: /\d+\s*Seconds|Please wait/i },
+          ];
+
+          async function doChain(browser, main, key, label, btnRe, rules, maxTimes, state) {
+            const res = { label, start: state[key].done, end: state[key].done, max: state[key].max || maxTimes, rate: state[key].rate, ok: 0, fail: 0 };
+            if (res.start == null) { log(label + '：读不到次数'); res.note = '读不到次数'; return res; }
+            let tries = 0;
+            while (res.end < res.max && tries < (res.max - res.start) + 2 && Date.now() < DEADLINE) {
+              tries++;
+              log(`==== ${label} 第 ${tries} 次（今天 ${res.end}/${res.max}）====`);
+              const ad = await openEarn(browser, main, btnRe, 'Earn with ' + label);
+              if (ad) await runAd(browser, ad, main, rules, `${key}${tries}`);
+              await closeExtras(browser, main);
+              const s = await gotoPanel(main);
+              const now = s && s[key].done;
+              if (now != null && now > res.end) { res.ok += now - res.end; res.end = now; log(`${label} 成功，今天 ${now}/${res.max}`); }
+              else { res.fail++; log(`${label} 本次没加上`); }
+              if (s) Object.assign(state, s);
+            }
+            if (Date.now() >= DEADLINE && res.end < res.max) res.note = '总时长到了，提前停止';
+            return res;
+          }
+
+          // ---------- 主流程 ----------
+          (async () => {
+            const report = [], warn = [];
+            const now8 = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 16).replace('T', ' ');
+            if (!USERNAME || !PASSWORD) { await tg('❌ switched.cloud：没配置 ZALERIS_USERNAME / ZALERIS_PASSWORD'); process.exit(1); }
+            const args = ['--window-size=1400,900', '--lang=en-US', '--no-first-run', '--disable-dev-shm-usage'];
+            if (IS_PROXY) args.push('--proxy-server=' + PROXY_URL);
+            log(IS_PROXY ? '浏览器走代理 ' + PROXY_URL : '浏览器直连');
+            const { browser, page } = await connect({
+              headless: false, turnstile: true, args, disableXvfb: false,
+              customConfig: {}, connectOption: { defaultViewport: { width: 1400, height: 900 } },
+            });
+            page.setDefaultTimeout(STEP); page.setDefaultNavigationTimeout(STEP);
+            browser.on('targetcreated', async t => {
+              try { const pg = await t.page(); if (pg) { pg.setDefaultTimeout(STEP); pg.setDefaultNavigationTimeout(STEP); } } catch (e) {}
+            });
+            let failed = false;
+            try {
+              // 1. 登录 + 进容器页
+              if (!(await login(page))) throw new Error('登录失败（3 次都没进去，可能 CF 没过或账号密码不对）');
+              let s0 = await openPanel(page);
+              if (!s0) throw new Error('打不开 panel.switched.cloud/tokens');
+              await shot(page, 'panel-start');
+              const startTotal = total(s0);
+              log('初始：', JSON.stringify(s0));
+              let state = { ...s0 };
+
+              // 2. 每日签到
+              let claimLine = '';
+              if (state.canClaim) {
+                const before = total(state);
+                await clickText(page, /Claim today/i, "Claim today's Cloud Tokens", 10000);
+                await sleep(2500);
+                const toast = await grabToast(page);
+                const s = await gotoPanel(page);
+                if (s) state = s;
+                const got = total(state) != null && before != null ? +(total(state) - before).toFixed(2) : null;
+                claimLine = `每日签到：${state.streak || '已点'}${got != null ? `，本次 +${got}` : ''}${toast ? `（提示：${toast}）` : ''}`;
+                if (state.canClaim) warn.push('签到按钮还在，可能没签上');
+              } else {
+                claimLine = `每日签到：今天已签过（${state.streak || '—'}）`;
+              }
+              report.push(claimLine);
+              await shot(page, 'after-claim');
+
+              // 3. 续期 Add runtime
+              let spent = 0;
+              if (ADD_TOKENS > 0 && (state.balance || 0) >= ADD_TOKENS) {
+                const rtBefore = state.runtime, hBefore = runtimeHours(state.runtime), untilBefore = state.until;
+                const balBefore = state.balance;
+                if (await clickText(page, /^add runtime$/i, 'Add runtime（页面）', 10000)) {
+                  const DLG = '[role=dialog], [role=alertdialog], [aria-modal=true], dialog[open]';
+                  const dlg = await within(page.waitForSelector(DLG.split(', ').map(x => x + ' input').join(', '), { visible: true, timeout: STEP }));
+                  if (dlg) {
+                    await dlg.click({ clickCount: 3 }); await dlg.type(String(ADD_TOKENS), { delay: 50 });
+                    await sleep(500);
+                    await shot(page, 'add-runtime-dialog');
+                    if (!(await clickText(page, /^add runtime$/i, 'Add runtime（弹窗）', 10000, DLG.split(', ').map(x => x + ' button').join(', ')))) {
+                      await dlg.press('Enter'); log('弹窗按钮没找到，回车提交');
+                    }
+                    const end = Date.now() + STEP;
+                    while (Date.now() < end && await page.$(DLG)) await sleep(500);
+                    if (await page.$(DLG)) { warn.push('续期弹窗 30 秒没关'); await shot(page, 'add-runtime-stuck'); await page.keyboard.press('Escape'); }
+                  } else warn.push('续期弹窗没出现');
+                }
+                await sleep(1500);
+                const s = await gotoPanel(page);
+                if (s) state = s;
+                const hAfter = runtimeHours(state.runtime);
+                spent = balBefore != null && state.balance != null ? Math.max(0, balBefore - state.balance) : 0;
+                const diff = hAfter != null && hBefore != null ? Math.round(hAfter - hBefore) : null;
+                report.push(`容器续期：${rtBefore || '?'} → ${state.runtime || '?'}${diff != null ? `（${diff >= 0 ? '+' : ''}${diff} 小时）` : ''}，用了 ${spent} 个 Token`
+                  + (state.until ? `，到期 ${state.until}` : ''));
+                if (!(diff > 0)) warn.push('剩余时间没增加');
+                await shot(page, 'after-runtime');
+              } else {
+                report.push(`容器续期：Token 不够 ${ADD_TOKENS} 个，跳过（剩余 ${state.runtime || '?'}）`);
+              }
+
+              // 4. Linkvertise
+              const lv = await doChain(browser, page, 'lv', 'Linkvertise', /Earn with Linkvertise/i, LV_RULES, LV_MAX, state);
+              // 5. Cuty
+              const cuty = await doChain(browser, page, 'cuty', 'Cuty', /Earn with Cuty/i, CUTY_RULES, CUTY_MAX, state);
+
+              const fin = await gotoPanel(page) || state;
+              await shot(page, 'panel-end');
+              const endTotal = total(fin);
+              for (const c of [lv, cuty]) {
+                const gain = c.rate != null ? +(c.ok * c.rate).toFixed(2) : null;
+                report.push(`${c.label}：本次成功 ${c.ok} 次${c.fail ? `、失败 ${c.fail} 次` : ''}，今天 ${c.end ?? '?'}/${c.max}`
+                  + (gain != null ? `，获得 ${gain} 个` : '') + (c.note ? `（${c.note}）` : ''));
+              }
+              const earned = startTotal != null && endTotal != null ? +(endTotal - startTotal + spent).toFixed(2) : null;
+              const head = warn.length ? '⚠️' : '✅';
+              await tg([
+                `${head} switched.cloud 每日任务（${now8}）`,
+                `账号：${USERNAME}`,
+                `Cloud Tokens：${startTotal ?? '?'} → ${endTotal ?? '?'}` + (earned != null ? `，今天共获得 ${earned} 个` : '') + (spent ? `（续期已花 ${spent} 个）` : ''),
+                ...report,
+                `容器剩余：${fin.runtime || '?'}${fin.until ? `，到期 ${fin.until}` : ''}`,
+                `网络：${IS_PROXY ? '代理' : '直连'}${PROXY_NOTE ? `（${PROXY_NOTE}）` : ''}`,
+                ...(warn.length ? ['注意：' + warn.join('；')] : []),
+              ].join('\n'));
+            } catch (e) {
+              failed = true;
+              await shot(page, 'error');
+              await tg(`❌ switched.cloud 每日任务失败（${now8}）\n账号：${USERNAME}\n原因：${String(e.message || e).slice(0, 300)}\n`
+                + (report.length ? report.join('\n') + '\n' : '') + `网络：${IS_PROXY ? '代理' : '直连'}${PROXY_NOTE ? `（${PROXY_NOTE}）` : ''}`);
+            } finally {
+              await within(browser.close(), 10000);
+            }
+            process.exit(failed ? 1 : 0);
+          })();
+          JS
+          node earn.js
+
+      - name: 上传截图（只在 Actions 里看，不发 TG）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: bot/shots/
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Cleanup proxy
+        if: always()
+        run: |
+          pkill -9 -f "xray run" || true
+          pkill -9 -f "sing-box run" || true
+          rm -rf "$RUNNER_TEMP/proxy"
+          echo "代理已清理"
+
+      - name: 只保留本次运行记录
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          WF_ID=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" --jq .workflow_id)
+          gh api --paginate "repos/${{ github.repository }}/actions/workflows/$WF_ID/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.id != ${{ github.run_id }}) | select(.status == "completed") | .id' |
+          while read -r id; do
+            gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id" >/dev/null && echo "已删除旧记录 $id" || true
+          done
