@@ -29,10 +29,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
       - name: Setup optional VLESS node
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
@@ -216,11 +212,8 @@ jobs:
       - name: 安装浏览器环境
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb > /dev/null
-          mkdir -p bot && cd bot
-          npm init -y > /dev/null
-          npm i --no-audit --no-fund puppeteer-real-browser@latest
-          which google-chrome || npx -y @puppeteer/browsers install chrome@stable
+          sudo apt-get install -y -qq xvfb python3-tk scrot > /dev/null
+          pip install -q "seleniumbase==4.58.1" requests pyautogui
 
       - name: 签到 / 续期 / 看广告
         env:
@@ -228,512 +221,575 @@ jobs:
           ZALERIS_PASSWORD: ${{ secrets.ZALERIS_PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        working-directory: bot
         run: |
-          cat > earn.js <<'JS'
-          // switched.cloud 每日领 Cloud Tokens + 续期 + 看广告（puppeteer-real-browser）
-          const { connect } = require('puppeteer-real-browser');
-          const fs = require('fs');
+          cat > earn.py <<'PY'
+          # switched.cloud 每日：登录 → 签到 → 续期 → Linkvertise ×10 → Cuty ×2 → TG
+          # SeleniumBase UC + CDP 模式，必须走本地代理；CF 先等自动打勾，不行真鼠标点一次，再不行刷新重试一次
+          import os, re, json, time, datetime, itertools, requests
+          from seleniumbase import SB
 
-          const USERNAME = process.env.ZALERIS_USERNAME || '';
-          const PASSWORD = process.env.ZALERIS_PASSWORD || '';
-          const TG_TOKEN = process.env.TG_BOT_TOKEN || '';
-          const TG_CHAT = process.env.TG_CHAT_ID || '';
-          const IS_PROXY = process.env.IS_PROXY === 'true';
-          const PROXY_URL = process.env.PROXY_URL || 'socks5://127.0.0.1:1080';
-          const PROXY_NOTE = process.env.PROXY_NOTE || '';
-          const STEP = (+process.env.STEP_TIMEOUT || 30) * 1000;         // 每个动作最多等多久
-          const LV_MAX = +process.env.LV_TIMES || 10;                     // Linkvertise 每天次数
-          const CUTY_MAX = +process.env.CUTY_TIMES || 2;                  // Cuty 每天次数
-          const ADD_TOKENS = +process.env.ADD_TOKENS || 1;                // 续期用几个 Token（1 个 = 1 天）
-          const DEADLINE = Date.now() + (+process.env.TOTAL_MINUTES || 45) * 60000;
+          USERNAME = os.environ.get("ZALERIS_USERNAME", "")
+          PASSWORD = os.environ.get("ZALERIS_PASSWORD", "")
+          TG_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
+          TG_CHAT = os.environ.get("TG_CHAT_ID", "")
+          IS_PROXY = os.environ.get("IS_PROXY") == "true"
+          PROXY_URL = os.environ.get("PROXY_URL", "socks5://127.0.0.1:1080")
+          PROXY_NOTE = os.environ.get("PROXY_NOTE", "")
+          STEP = int(os.environ.get("STEP_TIMEOUT", "30"))          # 每个动作卡住最多等几秒
+          LV_MAX = int(os.environ.get("LV_TIMES", "10"))
+          CUTY_MAX = int(os.environ.get("CUTY_TIMES", "2"))
+          ADD_TOKENS = int(os.environ.get("ADD_TOKENS", "1"))
+          DEADLINE = time.time() + int(os.environ.get("TOTAL_MINUTES", "45")) * 60
 
-          const LOGIN_URL = 'https://accounts.zaleris.com/login';
-          const PANEL_URL = 'https://panel.switched.cloud/tokens';
+          LOGIN_URL = "https://accounts.zaleris.com/login"
+          PANEL_URL = "https://panel.switched.cloud/tokens"
+          PANEL_HOST = "panel.switched.cloud"
 
-          const sleep = ms => new Promise(r => setTimeout(r, ms));
-          const log = (...a) => console.log(new Date(Date.now() + 8 * 3600e3).toISOString().slice(11, 19), ...a);
-          let shotN = 0;
-          async function shot(p, name) {
-            try {
-              fs.mkdirSync('shots', { recursive: true });
-              await p.screenshot({ path: `shots/${String(++shotN).padStart(3, '0')}-${name}.png` });
-            } catch (e) {}
-          }
-          async function tg(text) {
-            console.log('\n' + text);
-            if (!TG_TOKEN || !TG_CHAT) return;
-            try {
-              await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ chat_id: TG_CHAT, text, disable_web_page_preview: true }),
-              });
-            } catch (e) { console.log('TG 发送失败:', e.message); }
-          }
-          // 有超时的包装：卡住最多等 ms 就继续
-          const within = (promise, ms = STEP) => Promise.race([promise, sleep(ms).then(() => null)]).catch(() => null);
+          os.makedirs("shots", exist_ok=True)
+          _shot = itertools.count(1)
+          _mark = itertools.count(1)
 
-          // ---------- 找元素 / 点击 ----------
-          const CLICKABLE = 'button, a, [role=button], input[type=submit], input[type=button]';
-          async function findByText(p, re, sel = CLICKABLE) {
-            const h = await p.evaluateHandle((sel, src, flags) => {
-              const r = new RegExp(src, flags);
-              const els = [...document.querySelectorAll(sel)].filter(e => {
-                const t = (e.innerText || e.value || e.textContent || '').replace(/\s+/g, ' ').trim();
-                if (!r.test(t)) return false;
-                if (e.disabled || e.getAttribute('aria-disabled') === 'true') return false;
-                const b = e.getBoundingClientRect(), s = getComputedStyle(e);
-                return b.width > 0 && b.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.pointerEvents !== 'none';
-              });
-              els.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
-              return els[0] || null;
-            }, sel, re.source, re.flags).catch(() => null);
-            if (!h) return null;
-            const el = h.asElement();
-            if (!el) { await h.dispose().catch(() => {}); return null; }
-            return el;
-          }
-          async function waitText(p, re, timeout = STEP, sel) {
-            const end = Date.now() + timeout;
-            while (Date.now() < end) {
-              const el = await findByText(p, re, sel);
-              if (el) return el;
-              await sleep(500);
-            }
-            return null;
-          }
-          // 鼠标点击：任何鼠标异常（如 'left' is not pressed）都吞掉，不让整个流程崩
-          async function humanClick(p, x, y) {
-            for (let i = 0; i < 2; i++) {
-              try {
-                await p.mouse.up().catch(() => {});           // 清掉残留的按下状态
-                await p.mouse.move(x - 40 - Math.random() * 30, y - 15 - Math.random() * 15);
-                await p.mouse.move(x, y, { steps: 10 });
-                await sleep(80 + Math.random() * 120);
-                await p.mouse.down();
-                await sleep(60 + Math.random() * 60);
-                await p.mouse.up();
-                return true;
-              } catch (e) {
-                log('鼠标点击异常，重试：' + e.message);
-                await sleep(600);
-              }
-            }
-            return false;
-          }
-          async function clickEl(p, el) {
-            try {
-              await el.evaluate(e => e.scrollIntoView({ block: 'center' }));
-              await sleep(300);
-              const b = await el.boundingBox();
-              if (b) { await humanClick(p, b.x + b.width / 2, b.y + b.height / 2); return true; }
-            } catch (e) {}
-            try { await el.evaluate(e => e.click()); return true; } catch (e) { return false; }
-          }
-          async function clickText(p, re, name, timeout = STEP, sel) {
-            const el = await waitText(p, re, timeout, sel);
-            if (!el) { log('没找到：' + name); return false; }
-            await clickEl(p, el);
-            log('点击：' + name);
-            return true;
-          }
-          const bodyText = p => p.evaluate(() => document.body ? document.body.innerText : '').catch(() => '');
 
-          // ---------- Cloudflare Turnstile ----------
-          const hasTurnstile = p => p.evaluate(() => !!document.querySelector(
-            'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile')).catch(() => false);
-          const cfPassed = p => p.evaluate(() => {
-            const i = document.querySelector('input[name="cf-turnstile-response"]');
-            return !!(i && i.value && i.value.length > 10);
-          }).catch(() => false);
-          async function clickTurnstile(p) {
-            const box = await p.evaluate(() => {
-              let b = null;
-              const f = [...document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]')]
-                .map(e => e.getBoundingClientRect()).find(r => r.width > 100);
-              if (f) b = f;
-              if (!b) {
-                const inp = document.querySelector('input[name="cf-turnstile-response"]');
-                let el = inp && inp.parentElement;
-                while (el && el.getBoundingClientRect().width < 100) el = el.parentElement;
-                if (el) b = el.getBoundingClientRect();
-              }
-              if (!b) { const c = document.querySelector('.cf-turnstile'); if (c) b = c.getBoundingClientRect(); }
-              if (b && (b.top < 0 || b.bottom > innerHeight)) { scrollBy(0, b.top - innerHeight / 2); return 'scrolled'; }
-              return b ? { x: b.x, y: b.y, w: b.width, h: b.height } : null;
-            }).catch(() => null);
-            if (box === 'scrolled') { await sleep(500); return clickTurnstile(p); }
-            if (!box) return false;
-            await humanClick(p, box.x + 30 + Math.random() * 6, box.y + box.h / 2 + Math.random() * 4 - 2);
-            return true;
-          }
-          // puppeteer-real-browser 开了 turnstile:true，会自己去点 CF；
-          // 先等它（代理 IP 好时会直接自动打勾），15 秒还没过再自己点，最多 2 次、间隔 8 秒，
-          // 不在它验证中途乱点（乱点会变成 Verification failed）
-          let cfBusy = false;
-          async function solveTurnstile(p, tag) {
-            if (!(await hasTurnstile(p))) return true;
-            const start = Date.now();
-            let clicks = 0, lastClick = 0;
-            while (Date.now() - start < STEP) {
-              if (await cfPassed(p)) { log(`CF 已通过（${tag}，${clicks ? '鼠标点击后' : '自动'}）`); return true; }
-              const t = Date.now() - start;
-              if (t > 15000 && clicks < 2 && Date.now() - lastClick > 8000 && !cfBusy) {
-                cfBusy = true;
-                try { if (await clickTurnstile(p)) { clicks++; lastClick = Date.now(); log(`CF 兜底鼠标点击第 ${clicks} 次（${tag}）`); } }
-                catch (e) { log('CF 点击异常：' + e.message); }
-                finally { cfBusy = false; }
-              }
-              await sleep(1000);
-            }
-            const ok = await cfPassed(p);
-            log(`CF ${ok ? '已通过' : '未通过'}（${tag}）`);
-            await shot(p, `cf-${tag}-${ok ? '已通过' : '未通过'}`);
-            return ok;
-          }
+          def now8(fmt="%H:%M:%S"):
+              return (datetime.datetime.utcnow() + datetime.timedelta(hours=8)).strftime(fmt)
 
-          // ---------- 面板数据 ----------
-          async function readState(p) {
-            return p.evaluate(() => {
-              const t = document.body.innerText;
-              const num = s => (s == null ? null : parseFloat(String(s).replace(/,/g, '')));
-              const m = re => { const r = t.match(re); return r ? r : null; };
-              const chain = name => {
-                const r = m(new RegExp(name + '[\\s\\S]{0,200}?(\\d+)\\s*of\\s*(\\d+)\\s*today', 'i'));
-                const rate = m(new RegExp(name + '\\s*\\n?\\s*Pays\\s*([\\d.]+)', 'i'));
-                return { done: r ? +r[1] : null, max: r ? +r[2] : null, rate: rate ? num(rate[1]) : null };
-              };
-              const bal = m(/Balance\s*\n?\s*([\d.,]+)\s*Cloud Tokens?/i) || m(/([\d.,]+)\s*Cloud Tokens?/i);
-              const frac = m(/([\d.]+)\s*of a Cloud Token saved/i);
-              const streak = m(/Daily streak\s*\n?\s*(Day\s*\d+[^\n]*)/i);
-              const runtime = m(/Runtime\s*\n?\s*((?:\d+\s*(?:days?|hours?|minutes?)\s*)+)/i);
-              const until = m(/lasts until\s*([^.\n]+)/i);
-              const claimBtn = [...document.querySelectorAll('button')].find(b => /Claim today/i.test(b.innerText));
-              return {
-                balance: bal ? num(bal[1]) : null,
-                frac: frac ? num(frac[1]) : 0,
-                streak: streak ? streak[1].trim() : '',
-                runtime: runtime ? runtime[1].trim() : '',
-                until: until ? until[1].trim() : '',
-                canClaim: !!(claimBtn && !claimBtn.disabled),
-                lv: chain('Linkvertise'),
-                cuty: chain('Cuty'),
-              };
-            }).catch(() => null);
-          }
-          const total = s => (s && s.balance != null ? +(s.balance + (s.frac || 0)).toFixed(2) : null);
-          function runtimeHours(s) {
-            if (!s) return null;
-            const d = s.match(/(\d+)\s*day/i), h = s.match(/(\d+)\s*hour/i), mi = s.match(/(\d+)\s*min/i);
-            if (!d && !h && !mi) return null;
-            return (d ? +d[1] * 24 : 0) + (h ? +h[1] : 0) + (mi ? +mi[1] / 60 : 0);
-          }
-          async function gotoPanel(p) {
-            await within(p.goto(PANEL_URL, { waitUntil: 'domcontentloaded', timeout: STEP }), STEP + 2000);
-            for (let i = 0; i < STEP / 1000; i++) {
-              const s = await readState(p);
-              if (s && s.balance != null && s.lv.done != null) return s;
-              await sleep(1000);
-            }
-            return readState(p);
-          }
-          async function grabToast(p) {
-            return p.evaluate(() => [...document.querySelectorAll(
-              '[data-sonner-toast], [role=status], [role=alert], .toast, .Toastify__toast, [class*="toast"], [class*="notification"]')]
-              .map(e => e.innerText.trim()).filter(Boolean).join(' | ').slice(0, 200)).catch(() => '');
-          }
 
-          // ---------- 登录 ----------
-          async function login(p) {
-            for (let n = 1; n <= 3; n++) {
-              log(`登录第 ${n} 次`);
-              await within(p.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: STEP }), STEP + 2000);
-              await sleep(2000);
-              if (!/zaleris\.com\/login/.test(p.url())) { log('已是登录状态：' + p.url()); return true; }
-              const user = await within(p.waitForSelector(
-                'input[name=username], input#username, input[autocomplete=username], input[type=email], input[type=text]',
-                { visible: true, timeout: STEP }));
-              const pass = await within(p.waitForSelector('input[type=password]', { visible: true, timeout: STEP }));
-              if (!user || !pass) { await shot(p, `login-${n}-no-form`); continue; }
-              await user.click({ clickCount: 3 }); await user.type(USERNAME, { delay: 40 });
-              await pass.click({ clickCount: 3 }); await pass.type(PASSWORD, { delay: 40 });
-              const cfOk = await solveTurnstile(p, `login${n}`);
-              await shot(p, `login-${n}-filled`);
-              if (!cfOk) { log('CF 没过，刷新登录页重来'); continue; }
-              if (!(await clickText(p, /^sign in$/i, 'Sign in'))) await p.keyboard.press('Enter');
-              const end = Date.now() + STEP;
-              while (Date.now() < end) {
-                if (!/zaleris\.com\/login/.test(p.url())) { log('登录成功：' + p.url()); return true; }
-                await sleep(1000);
-              }
-              log('登录未跳转，提示：' + (await grabToast(p) || '无'));
-              await shot(p, `login-${n}-fail`);
-            }
-            return false;
-          }
-          async function openPanel(p) {
-            for (let n = 1; n <= 3; n++) {
-              await within(p.goto(PANEL_URL, { waitUntil: 'domcontentloaded', timeout: STEP }), STEP + 2000);
-              const end = Date.now() + STEP;
-              while (Date.now() < end) {
-                const url = p.url();
-                if (/panel\.switched\.cloud/.test(url)) {
-                  const s = await readState(p);
-                  if (s && s.balance != null) return s;
-                } else if (/zaleris\.com/.test(url)) {
-                  // 单点登录授权页：点继续 / 授权
-                  const btn = await findByText(p, /^(continue|authorize|allow|accept|sign in with zaleris|log ?in)/i);
-                  if (btn) { await clickEl(p, btn); log('授权页点击继续'); await sleep(3000); }
-                  if (/\/login/.test(url)) await login(p);
-                } else {
-                  const btn = await findByText(p, /zaleris|sign in|log ?in/i);
-                  if (btn) { await clickEl(p, btn); await sleep(3000); }
-                }
-                await sleep(1000);
-              }
-              await shot(p, `panel-${n}-fail`);
-            }
-            return null;
-          }
+          def log(*a):
+              print(now8(), *a, flush=True)
 
-          // ---------- 广告页 ----------
-          async function closeExtras(browser, main) {
-            for (const pg of await browser.pages()) if (pg !== main) await within(pg.close(), 5000);
-            await within(main.bringToFront(), 5000);
-          }
-          // 点 Earn 按钮，返回弹出的新页面（不管网址）；没有新页面但本页跳走了就用本页
-          async function openEarn(browser, main, re, name) {
-            const before = new Set(await browser.pages());
-            if (!(await clickText(main, re, name, 10000))) return null;
-            const end = Date.now() + STEP;
-            while (Date.now() < end) {
-              const np = (await browser.pages()).filter(x => !before.has(x));
-              if (np.length) { const ad = np[np.length - 1]; await within(ad.bringToFront(), 5000); return ad; }
-              if (!/panel\.switched\.cloud/.test(main.url())) return main;
-              await sleep(500);
-            }
-            log(name + '：30 秒内没弹出新页面');
-            return null;
-          }
-          // 点了最后一步后，等回到容器页面（新开的或当前页）
-          async function waitBack(browser, ad, main) {
-            const end = Date.now() + STEP;
-            while (Date.now() < end) {
-              for (const pg of await browser.pages()) {
-                if (pg !== main && /panel\.switched\.cloud/.test(pg.url())) { await sleep(3000); return true; }
-              }
-              await sleep(1000);
-            }
-            return false;
-          }
-          // 通用状态机：按页面上出现的按钮往下走；连续 STEP 没有进展就放弃
-          async function runAd(browser, ad, main, rules, tag) {
-            let last = Date.now(), lastName = '', lastAt = 0, finished = false;
-            const hard = Date.now() + STEP * 8;
-            while (Date.now() < hard && Date.now() - last < STEP) {
-              // 回到面板就算结束
-              if (ad !== main && /panel\.switched\.cloud/.test(ad.url())) { finished = true; break; }
-              // 关掉广告弹出的其它标签页
-              for (const pg of await browser.pages()) {
-                if (pg !== main && pg !== ad && !/panel\.switched\.cloud/.test(pg.url())) await within(pg.close(), 3000);
-              }
-              await within(ad.bringToFront(), 3000);
-              let acted = false;
-              for (const r of rules) {
-                if (r.wait) { // 倒计时中：算作有进展
-                  const t = await bodyText(ad);
-                  if (r.wait.test(t)) { last = Date.now(); }
-                  continue;
-                }
-                const el = await findByText(ad, r.re, r.sel);
-                if (!el) continue;
-                if (r.name === lastName && Date.now() - lastAt < (r.cooldown || 5000)) { acted = true; break; }
-                if (r.cf) await solveTurnstile(ad, tag + '-' + r.name.replace(/\W+/g, ''));
-                await clickEl(ad, el);
-                log(`${tag} 点击：${r.name}`);
-                await shot(ad, `${tag}-${r.name.replace(/\W+/g, '')}`);
-                lastName = r.name; lastAt = Date.now(); last = Date.now(); acted = true;
-                if (r.then) { await sleep(800); await clickText(ad, r.then.re, r.then.name, 5000); }
-                if (r.final) { finished = await waitBack(browser, ad, main) || true; return finished; }
-                break;
-              }
-              if (!acted && (await hasTurnstile(ad)) && !(await cfPassed(ad))) {
-                await solveTurnstile(ad, tag + '-cf'); last = Date.now();
-              }
-              await sleep(1500);
-            }
-            if (!finished) { log(`${tag}：卡住超过 ${STEP / 1000} 秒，放弃本次`); await shot(ad, `${tag}-卡住`); }
-            return finished;
-          }
-          const LV_RULES = [
-            { re: /^open here/i, name: 'Open here', final: true },
-            { re: /^watch ads/i, name: 'Watch Ads', sel: 'button, a, label, li, span, div, [role=radio], [role=button]',
-              then: { re: /^continue$/i, name: 'Continue' } },
-            { re: /^continue$/i, name: 'Continue' },
-            { re: /^get access$/i, name: 'Get access' },
-          ];
-          const CUTY_RULES = [
-            { re: /^go\b/i, name: 'Go', final: true },
-            { re: /i am not a robot/i, name: 'I am not a robot', cf: true },
-            { re: /^continue$/i, name: 'Continue' },
-            { wait: /\d+\s*Seconds|Please wait/i },
-          ];
 
-          async function doChain(browser, main, key, label, btnRe, rules, maxTimes, state) {
-            const res = { label, start: state[key].done, end: state[key].done, max: state[key].max || maxTimes, rate: state[key].rate, ok: 0, fail: 0 };
-            if (res.start == null) { log(label + '：读不到次数'); res.note = '读不到次数'; return res; }
-            let tries = 0;
-            while (res.end < res.max && tries < (res.max - res.start) + 2 && Date.now() < DEADLINE) {
-              tries++;
-              log(`==== ${label} 第 ${tries} 次（今天 ${res.end}/${res.max}）====`);
-              const ad = await openEarn(browser, main, btnRe, 'Earn with ' + label);
-              if (ad) await runAd(browser, ad, main, rules, `${key}${tries}`);
-              await closeExtras(browser, main);
-              const s = await gotoPanel(main);
-              const now = s && s[key].done;
-              if (now != null && now > res.end) { res.ok += now - res.end; res.end = now; log(`${label} 成功，今天 ${now}/${res.max}`); }
-              else { res.fail++; log(`${label} 本次没加上`); }
-              if (s) Object.assign(state, s);
-            }
-            if (Date.now() >= DEADLINE && res.end < res.max) res.note = '总时长到了，提前停止';
-            return res;
-          }
+          def tg(text):
+              print("\n" + text, flush=True)
+              if TG_TOKEN and TG_CHAT:
+                  try:
+                      requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                                    json={"chat_id": TG_CHAT, "text": text, "disable_web_page_preview": True}, timeout=20)
+                  except Exception as e:
+                      print("TG 发送失败:", e)
 
-          // ---------- 主流程 ----------
-          (async () => {
-            const report = [], warn = [];
-            const now8 = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 16).replace('T', ' ');
-            if (!USERNAME || !PASSWORD) { await tg('❌ switched.cloud：没配置 ZALERIS_USERNAME / ZALERIS_PASSWORD'); process.exit(1); }
-            let browser, page, useProxy = IS_PROXY, netNote = PROXY_NOTE;
-            async function launch(proxy) {
-              const args = ['--window-size=1400,900', '--lang=en-US', '--no-first-run', '--disable-dev-shm-usage'];
-              if (proxy) args.push('--proxy-server=' + PROXY_URL);
-              log(proxy ? '浏览器走代理 ' + PROXY_URL : '浏览器直连');
-              const r = await connect({
-                headless: false, turnstile: true, args, disableXvfb: false,
-                customConfig: {}, connectOption: { defaultViewport: null },
-              });
-              browser = r.browser; page = r.page;
-              page.setDefaultTimeout(STEP); page.setDefaultNavigationTimeout(STEP);
-              browser.on('targetcreated', async t => {
-                try { const pg = await t.page(); if (pg) { pg.setDefaultTimeout(STEP); pg.setDefaultNavigationTimeout(STEP); } } catch (e) {}
-              });
-            }
-            await launch(useProxy);
-            let failed = false;
-            try {
-              // 1. 登录 + 进容器页
-              let logged = await login(page);
-              if (!logged && useProxy && process.env.CF_DIRECT_RETRY !== 'false') {
-                log('代理下登录失败，改直连重开浏览器再试');
-                await within(browser.close(), 10000);
-                useProxy = false; netNote = '代理下 CF 没过，已改直连';
-                await launch(false);
-                logged = await login(page);
-              }
-              if (!logged) throw new Error('登录失败（CF 没过或账号密码不对，截图见 Artifacts）');
-              let s0 = await openPanel(page);
-              if (!s0) throw new Error('打不开 panel.switched.cloud/tokens');
-              await shot(page, 'panel-start');
-              const startTotal = total(s0);
-              log('初始：', JSON.stringify(s0));
-              let state = { ...s0 };
 
-              // 2. 每日签到
-              let claimLine = '';
-              if (state.canClaim) {
-                const before = total(state);
-                await clickText(page, /Claim today/i, "Claim today's Cloud Tokens", 10000);
-                await sleep(2500);
-                const toast = await grabToast(page);
-                const s = await gotoPanel(page);
-                if (s) state = s;
-                const got = total(state) != null && before != null ? +(total(state) - before).toFixed(2) : null;
-                claimLine = `每日签到：${state.streak || '已点'}${got != null ? `，本次 +${got}` : ''}${toast ? `（提示：${toast}）` : ''}`;
-                if (state.canClaim) warn.push('签到按钮还在，可能没签上');
-              } else {
-                claimLine = `每日签到：今天已签过（${state.streak || '—'}）`;
-              }
-              report.push(claimLine);
-              await shot(page, 'after-claim');
+          class Bot:
+              def __init__(self, sb):
+                  self.sb = sb
+                  self.cdp = sb.cdp
+                  self.main = None
 
-              // 3. 续期 Add runtime
-              let spent = 0;
-              if (ADD_TOKENS > 0 && (state.balance || 0) >= ADD_TOKENS) {
-                const rtBefore = state.runtime, hBefore = runtimeHours(state.runtime), untilBefore = state.until;
-                const balBefore = state.balance;
-                if (await clickText(page, /^add runtime$/i, 'Add runtime（页面）', 10000)) {
-                  const DLG = '[role=dialog], [role=alertdialog], [aria-modal=true], dialog[open]';
-                  const dlg = await within(page.waitForSelector(DLG.split(', ').map(x => x + ' input').join(', '), { visible: true, timeout: STEP }));
-                  if (dlg) {
-                    await dlg.click({ clickCount: 3 }); await dlg.type(String(ADD_TOKENS), { delay: 50 });
-                    await sleep(500);
-                    await shot(page, 'add-runtime-dialog');
-                    if (!(await clickText(page, /^add runtime$/i, 'Add runtime（弹窗）', 10000, DLG.split(', ').map(x => x + ' button').join(', ')))) {
-                      await dlg.press('Enter'); log('弹窗按钮没找到，回车提交');
-                    }
-                    const end = Date.now() + STEP;
-                    while (Date.now() < end && await page.$(DLG)) await sleep(500);
-                    if (await page.$(DLG)) { warn.push('续期弹窗 30 秒没关'); await shot(page, 'add-runtime-stuck'); await page.keyboard.press('Escape'); }
-                  } else warn.push('续期弹窗没出现');
-                }
-                await sleep(1500);
-                const s = await gotoPanel(page);
-                if (s) state = s;
-                const hAfter = runtimeHours(state.runtime);
-                spent = balBefore != null && state.balance != null ? Math.max(0, balBefore - state.balance) : 0;
-                const diff = hAfter != null && hBefore != null ? Math.round(hAfter - hBefore) : null;
-                report.push(`容器续期：${rtBefore || '?'} → ${state.runtime || '?'}${diff != null ? `（${diff >= 0 ? '+' : ''}${diff} 小时）` : ''}，用了 ${spent} 个 Token`
-                  + (state.until ? `，到期 ${state.until}` : ''));
-                if (!(diff > 0)) warn.push('剩余时间没增加');
-                await shot(page, 'after-runtime');
-              } else {
-                report.push(`容器续期：Token 不够 ${ADD_TOKENS} 个，跳过（剩余 ${state.runtime || '?'}）`);
-              }
+              # ---------- 基础 ----------
+              def js(self, body):
+                  """执行 JS。整段包成 IIFE，最后一行是 })()，避开 SeleniumBase 删 return 的坑"""
+                  try:
+                      return self.cdp.evaluate("(() => {\n" + body + "\n})()")
+                  except Exception as e:
+                      log("JS 出错：", str(e)[:150])
+                      return None
 
-              // 4. Linkvertise
-              const lv = await doChain(browser, page, 'lv', 'Linkvertise', /Earn with Linkvertise/i, LV_RULES, LV_MAX, state);
-              // 5. Cuty
-              const cuty = await doChain(browser, page, 'cuty', 'Cuty', /Earn with Cuty/i, CUTY_RULES, CUTY_MAX, state);
+              def shot(self, name):
+                  try:
+                      self.cdp.save_screenshot(f"{next(_shot):03d}-{name}.png", folder="shots")
+                  except Exception:
+                      pass
 
-              const fin = await gotoPanel(page) || state;
-              await shot(page, 'panel-end');
-              const endTotal = total(fin);
-              for (const c of [lv, cuty]) {
-                const gain = c.rate != null ? +(c.ok * c.rate).toFixed(2) : null;
-                report.push(`${c.label}：本次成功 ${c.ok} 次${c.fail ? `、失败 ${c.fail} 次` : ''}，今天 ${c.end ?? '?'}/${c.max}`
-                  + (gain != null ? `，获得 ${gain} 个` : '') + (c.note ? `（${c.note}）` : ''));
-              }
-              const earned = startTotal != null && endTotal != null ? +(endTotal - startTotal + spent).toFixed(2) : null;
-              const head = warn.length ? '⚠️' : '✅';
-              await tg([
-                `${head} switched.cloud 每日任务（${now8}）`,
-                `账号：${USERNAME}`,
-                `Cloud Tokens：${startTotal ?? '?'} → ${endTotal ?? '?'}` + (earned != null ? `，今天共获得 ${earned} 个` : '') + (spent ? `（续期已花 ${spent} 个）` : ''),
-                ...report,
-                `容器剩余：${fin.runtime || '?'}${fin.until ? `，到期 ${fin.until}` : ''}`,
-                `网络：${useProxy ? '代理' : '直连'}${netNote ? `（${netNote}）` : ''}`,
-                ...(warn.length ? ['注意：' + warn.join('；')] : []),
-              ].join('\n'));
-            } catch (e) {
-              failed = true;
-              await shot(page, 'error');
-              await tg(`❌ switched.cloud 每日任务失败（${now8}）\n账号：${USERNAME}\n原因：${String(e.message || e).slice(0, 300)}\n`
-                + (report.length ? report.join('\n') + '\n' : '') + `网络：${useProxy ? '代理' : '直连'}${netNote ? `（${netNote}）` : ''}`);
-            } finally {
-              await within(browser.close(), 10000);
-            }
-            process.exit(failed ? 1 : 0);
-          })();
-          JS
-          node earn.js
+              def url(self):
+                  try:
+                      return self.cdp.get_current_url() or ""
+                  except Exception:
+                      return ""
+
+              def text(self):
+                  return self.js("return document.body ? document.body.innerText : ''") or ""
+
+              def goto(self, url):
+                  try:
+                      self.cdp.open(url)
+                  except Exception as e:
+                      log("打开页面出错：", str(e)[:120])
+                  time.sleep(2)
+
+              # 按文字找可点元素（不分大小写），打上标记返回选择器
+              def find(self, pattern, sel="button, a, [role=button], input[type=submit], input[type=button]"):
+                  n = next(_mark)
+                  ok = self.js(f"""
+          const r = new RegExp({json.dumps(pattern)}, 'i');
+          const els = [...document.querySelectorAll({json.dumps(sel)})].filter(e => {{
+            const t = (e.innerText || e.value || e.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (!r.test(t)) return false;
+            if (e.disabled || e.getAttribute('aria-disabled') === 'true') return false;
+            const b = e.getBoundingClientRect(), s = getComputedStyle(e);
+            return b.width > 0 && b.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+          }});
+          els.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+          if (!els.length) return false;
+          els[0].setAttribute('data-hk', '{n}');
+          els[0].scrollIntoView({{block: 'center'}});
+          return true;""")
+                  return f'[data-hk="{n}"]' if ok else None
+
+              def click(self, pattern, name, timeout=STEP, sel=None):
+                  end = time.time() + timeout
+                  while time.time() < end:
+                      s = self.find(pattern, sel) if sel else self.find(pattern)
+                      if s:
+                          time.sleep(0.4)
+                          try:
+                              self.cdp.click(s, timeout=5)
+                          except Exception:
+                              self.js(f"const e=document.querySelector('{s}'); if(e) e.click(); return 1")
+                          log("点击：" + name)
+                          return True
+                      time.sleep(0.5)
+                  log("没找到：" + name)
+                  return False
+
+              # 输入并核对，没输全就重输（直接写值并触发 input 事件）
+              def fill(self, sel, value, name):
+                  for i in range(3):
+                      try:
+                          self.cdp.click(sel, timeout=STEP)
+                          self.cdp.type(sel, value, timeout=STEP)
+                      except Exception as e:
+                          log(f"{name} 输入出错：{str(e)[:100]}")
+                      time.sleep(0.5)
+                      got = self.js(f"const e=document.querySelector({json.dumps(sel)}); return e ? e.value : null")
+                      if got == value:
+                          log(f"{name} 已输入完整（{len(value)} 位）")
+                          return True
+                      log(f"{name} 没输全（{len(got or '')}/{len(value)}），改用直接写入")
+                      self.js(f"""
+          const e = document.querySelector({json.dumps(sel)}); if (!e) return 0;
+          const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          set.call(e, {json.dumps(value)});
+          e.dispatchEvent(new Event('input', {{bubbles: true}}));
+          e.dispatchEvent(new Event('change', {{bubbles: true}}));
+          return 1""")
+                      time.sleep(0.5)
+                      got = self.js(f"const e=document.querySelector({json.dumps(sel)}); return e ? e.value : null")
+                      if got == value:
+                          log(f"{name} 已写入完整（{len(value)} 位）")
+                          return True
+                  return False
+
+              # ---------- CF Turnstile ----------
+              def has_cf(self):
+                  return bool(self.js("return !!document.querySelector('input[name=\"cf-turnstile-response\"], iframe[src*=\"challenges.cloudflare.com\"], .cf-turnstile')"))
+
+              def cf_ok(self):
+                  return bool(self.js("const i=document.querySelector('input[name=\"cf-turnstile-response\"]'); return !!(i && i.value && i.value.length > 10)"))
+
+              def wait_cf(self, secs):
+                  end = time.time() + secs
+                  while time.time() < end:
+                      if self.cf_ok():
+                          return True
+                      time.sleep(1)
+                  return self.cf_ok()
+
+              def solve_cf(self, tag):
+                  """先等 15 秒看会不会自动打勾；不会就真鼠标点一次，再等 15 秒"""
+                  if not self.has_cf():
+                      return True
+                  if self.wait_cf(15):
+                      log(f"CF 自动通过（{tag}）")
+                      self.shot(f"cf-{tag}-自动通过")
+                      return True
+                  log(f"CF 没自动打勾，鼠标点一次（{tag}）")
+                  try:
+                      self.cdp.gui_click_captcha()
+                  except Exception as e:
+                      log("鼠标点击出错：", str(e)[:120])
+                  ok = self.wait_cf(15)
+                  log(f"CF {'点击后通过' if ok else '未通过'}（{tag}）")
+                  self.shot(f"cf-{tag}-{'已通过' if ok else '未通过'}")
+                  return ok
+
+              # ---------- 面板数据 ----------
+              def state(self):
+                  return self.js(r"""
+          const t = document.body ? document.body.innerText : '';
+          const num = s => (s == null ? null : parseFloat(String(s).replace(/,/g, '')));
+          const m = re => t.match(re);
+          const chain = name => {
+            const r = m(new RegExp(name + '[\\s\\S]{0,200}?(\\d+)\\s*of\\s*(\\d+)\\s*today', 'i'));
+            const rate = m(new RegExp(name + '\\s*\\n?\\s*Pays\\s*([\\d.]+)', 'i'));
+            return {done: r ? +r[1] : null, max: r ? +r[2] : null, rate: rate ? num(rate[1]) : null};
+          };
+          const bal = m(/Balance\s*\n?\s*([\d.,]+)\s*Cloud Tokens?/i) || m(/([\d.,]+)\s*Cloud Tokens?/i);
+          const frac = m(/([\d.]+)\s*of a Cloud Token saved/i);
+          const streak = m(/Daily streak\s*\n?\s*(Day\s*\d+[^\n]*)/i);
+          const rt = m(/Runtime\s*\n?\s*((?:\d+\s*(?:days?|hours?|minutes?)\s*)+)/i);
+          const until = m(/lasts until\s*([^.\n]+)/i);
+          const cb = [...document.querySelectorAll('button')].find(b => /Claim today/i.test(b.innerText));
+          return {balance: bal ? num(bal[1]) : null, frac: frac ? num(frac[1]) : 0,
+            streak: streak ? streak[1].trim() : '', runtime: rt ? rt[1].trim() : '', until: until ? until[1].trim() : '',
+            canClaim: !!(cb && !cb.disabled), lv: chain('Linkvertise'), cuty: chain('Cuty')};""")
+
+              def panel(self):
+                  self.goto(PANEL_URL)
+                  end = time.time() + STEP
+                  while time.time() < end:
+                      s = self.state()
+                      if s and s.get("balance") is not None and s["lv"]["done"] is not None:
+                          return s
+                      time.sleep(1)
+                  return self.state()
+
+              def toast(self):
+                  return (self.js("""return [...document.querySelectorAll('[data-sonner-toast],[role=status],[role=alert],.toast,[class*="toast"]')]
+                    .map(e => e.innerText.trim()).filter(Boolean).join(' | ').slice(0, 200)""") or "")
+
+              # ---------- 登录：最多 2 次（第 2 次是刷新重来） ----------
+              def login(self):
+                  for n in (1, 2):
+                      log(f"登录第 {n} 次")
+                      if n == 1:
+                          self.goto(LOGIN_URL)
+                      else:
+                          try:
+                              self.cdp.reload()
+                          except Exception:
+                              self.goto(LOGIN_URL)
+                          time.sleep(3)
+                      if "zaleris.com/login" not in self.url():
+                          log("已是登录状态：" + self.url())
+                          return True
+                      try:
+                          self.cdp.wait_for_element_visible("input[type=password]", timeout=STEP)
+                      except Exception:
+                          self.shot(f"login{n}-没有表单")
+                          continue
+                      user_sel = self.js("""
+          const c = ['input[name=username]', 'input#username', 'input[autocomplete=username]', 'input[type=email]', 'input[type=text]'];
+          for (const s of c) { const e = document.querySelector(s); if (e && e.offsetParent) return s; }
+          return null""") or "input[type=text]"
+                      time.sleep(1.5)  # 等页面脚本挂好再输入，避免被重置
+                      u_ok = self.fill(user_sel, USERNAME, "账号")
+                      p_ok = self.fill("input[type=password]", PASSWORD, "密码")
+                      self.shot(f"login{n}-已填写")
+                      if not (u_ok and p_ok):
+                          log("账号或密码没输全，刷新重来")
+                          continue
+                      if not self.solve_cf(f"login{n}"):
+                          continue
+                      # CF 过程中输入框可能被清掉，点登录前再核对一次
+                      if self.js(f"const e=document.querySelector('input[type=password]'); return e ? e.value.length : 0") != len(PASSWORD):
+                          self.fill("input[type=password]", PASSWORD, "密码（复核）")
+                      if not self.click(r"^sign in$", "Sign in", 10):
+                          self.cdp.press_keys("input[type=password]", "\n")
+                      end = time.time() + STEP
+                      while time.time() < end:
+                          if "zaleris.com/login" not in self.url():
+                              log("登录成功：" + self.url())
+                              return True
+                          time.sleep(1)
+                      log("点了登录没跳转，提示：" + (self.toast() or "无"))
+                      self.shot(f"login{n}-没跳转")
+                  return False
+
+              def open_panel(self):
+                  for n in (1, 2):
+                      self.goto(PANEL_URL)
+                      end = time.time() + STEP
+                      while time.time() < end:
+                          u = self.url()
+                          if PANEL_HOST in u:
+                              s = self.state()
+                              if s and s.get("balance") is not None:
+                                  return s
+                          elif "zaleris.com" in u and "/login" not in u:
+                              if self.click(r"^(continue|authorize|allow|accept)", "授权继续", 3):
+                                  time.sleep(3)
+                          elif "/login" in u:
+                              return None
+                          time.sleep(1)
+                      self.shot(f"panel{n}-打不开")
+                  return None
+
+              # ---------- 标签页 ----------
+              def tabs(self):
+                  try:
+                      return list(self.cdp.get_tabs())
+                  except Exception:
+                      return []
+
+              def use(self, tab):
+                  try:
+                      self.cdp.switch_to_tab(tab)
+                  except Exception as e:
+                      log("切换标签页出错：", str(e)[:100])
+
+              def close_extras(self):
+                  for t in self.tabs():
+                      if t is not self.main:
+                          try:
+                              self.use(t)
+                              self.cdp.close_active_tab()
+                          except Exception:
+                              pass
+                  self.use(self.main)
+
+              def open_earn(self, pattern, name):
+                  before = self.tabs()
+                  if not self.click(pattern, name, 10):
+                      return False
+                  end = time.time() + STEP
+                  while time.time() < end:
+                      new = [t for t in self.tabs() if all(t is not b for b in before)]
+                      if new:
+                          self.use(new[-1])
+                          time.sleep(2)
+                          return True
+                      if PANEL_HOST not in self.url():   # 本页直接跳走了
+                          return True
+                      time.sleep(0.5)
+                  log(name + "：30 秒内没弹出新页面")
+                  return False
+
+              def back_on_panel(self):
+                  """最后一步点完后，等任意标签页回到容器页（最多 STEP 秒）"""
+                  end = time.time() + STEP
+                  while time.time() < end:
+                      for t in self.tabs():
+                          try:
+                              if t is not self.main and PANEL_HOST in (getattr(getattr(t, "target", None), "url", "") or ""):
+                                  time.sleep(3)
+                                  return True
+                          except Exception:
+                              pass
+                      if PANEL_HOST in self.url():
+                          time.sleep(3)
+                          return True
+                      time.sleep(1)
+                  return False
+
+              # 状态机：看页面上出现哪个按钮就点哪个；连续 STEP 秒没进展就放弃
+              def run_ad(self, rules, tag):
+                  last = time.time()
+                  hard = time.time() + STEP * 8
+                  last_name, last_at = "", 0
+                  while time.time() < hard and time.time() - last < STEP:
+                      if PANEL_HOST in self.url():
+                          return True
+                      txt = self.text()
+                      acted = False
+                      for r in rules:
+                          if "wait" in r:
+                              if re.search(r["wait"], txt, re.I):
+                                  last = time.time()
+                              continue
+                          s = self.find(r["re"], r.get("sel", "button, a, [role=button], input[type=submit], input[type=button]"))
+                          if not s:
+                              continue
+                          if r["name"] == last_name and time.time() - last_at < 6:
+                              acted = True
+                              break
+                          if r.get("cf") and not self.solve_cf(tag):
+                              self.shot(f"{tag}-CF未过")
+                              return False
+                          try:
+                              self.cdp.click(s, timeout=5)
+                          except Exception:
+                              self.js(f"const e=document.querySelector('{s}'); if(e) e.click(); return 1")
+                          log(f"{tag} 点击：{r['name']}")
+                          self.shot(f"{tag}-{re.sub(r'[^A-Za-z]', '', r['name'])}")
+                          last_name, last_at, last, acted = r["name"], time.time(), time.time(), True
+                          if r.get("then"):
+                              time.sleep(1)
+                              self.click(r["then"][0], r["then"][1], 5)
+                          if r.get("final"):
+                              self.back_on_panel()
+                              return True
+                          break
+                      if not acted and self.has_cf() and not self.cf_ok():
+                          if not self.solve_cf(tag):
+                              return False
+                          last = time.time()
+                      time.sleep(1.5)
+                  log(f"{tag}：卡住超过 {STEP} 秒，放弃本次")
+                  self.shot(f"{tag}-卡住")
+                  return False
+
+              def chain(self, key, label, btn, rules, max_times, st):
+                  c = st[key]
+                  res = {"label": label, "start": c["done"], "end": c["done"], "max": c["max"] or max_times,
+                         "rate": c["rate"], "ok": 0, "fail": 0, "note": ""}
+                  if res["start"] is None:
+                      res["note"] = "读不到次数"
+                      return res
+                  tries = 0
+                  while res["end"] < res["max"] and tries < (res["max"] - res["start"]) + 2 and time.time() < DEADLINE:
+                      tries += 1
+                      log(f"==== {label} 第 {tries} 次（今天 {res['end']}/{res['max']}）====")
+                      self.use(self.main)
+                      if self.open_earn(btn, "Earn with " + label):
+                          self.run_ad(rules, f"{key}{tries}")
+                      self.close_extras()
+                      s = self.panel()
+                      now = s and s[key]["done"]
+                      if now is not None and now > res["end"]:
+                          res["ok"] += now - res["end"]
+                          res["end"] = now
+                          log(f"{label} 成功，今天 {now}/{res['max']}")
+                      else:
+                          res["fail"] += 1
+                          log(f"{label} 本次没加上")
+                      if s:
+                          st.update(s)
+                  if time.time() >= DEADLINE and res["end"] < res["max"]:
+                      res["note"] = "总时长到了，提前停止"
+                  return res
+
+
+          LV_RULES = [
+              {"re": r"^open here", "name": "Open here", "final": True},
+              {"re": r"^watch ads", "name": "Watch Ads", "sel": "button, a, label, li, span, div, [role=radio], [role=button]",
+               "then": (r"^continue$", "Continue")},
+              {"re": r"^continue$", "name": "Continue"},
+              {"re": r"^get access$", "name": "Get access"},
+          ]
+          CUTY_RULES = [
+              {"re": r"^go\b", "name": "Go", "final": True},
+              {"re": r"i am not a robot", "name": "I am not a robot", "cf": True},
+              {"re": r"^continue$", "name": "Continue"},
+              {"wait": r"\d+\s*Seconds|Please wait"},
+          ]
+
+
+          def total(s):
+              return round(s["balance"] + (s.get("frac") or 0), 2) if s and s.get("balance") is not None else None
+
+
+          def hours(rt):
+              if not rt:
+                  return None
+              d, h, m = (re.search(p, rt, re.I) for p in (r"(\d+)\s*day", r"(\d+)\s*hour", r"(\d+)\s*min"))
+              if not (d or h or m):
+                  return None
+              return (int(d.group(1)) * 24 if d else 0) + (int(h.group(1)) if h else 0) + (int(m.group(1)) / 60 if m else 0)
+
+
+          def main():
+              start_time = now8("%Y-%m-%d %H:%M")
+              net = f"代理{'（' + PROXY_NOTE + '）' if PROXY_NOTE else ''}"
+              if not USERNAME or not PASSWORD:
+                  tg("❌ switched.cloud：没配置 ZALERIS_USERNAME / ZALERIS_PASSWORD")
+                  raise SystemExit(1)
+              if not IS_PROXY:
+                  tg(f"❌ switched.cloud 每日任务没执行（{start_time}）\n原因：代理不可用（{PROXY_NOTE or '没配置 NODE_LINK'}），按要求不走直连")
+                  raise SystemExit(1)
+              report, warn = [], []
+              with SB(uc=True, test=True, locale="en", xvfb=True, proxy=PROXY_URL,
+                      window_size="1400,900", ad_block=False) as sb:
+                  sb.activate_cdp_mode("about:blank")
+                  bot = Bot(sb)
+                  bot.main = sb.cdp.get_active_tab()
+                  try:
+                      if not bot.login():
+                          raise RuntimeError("登录失败（CF 没过或账号密码不对，截图见 Artifacts）")
+                      s0 = bot.open_panel()
+                      if not s0:
+                          raise RuntimeError("打不开 panel.switched.cloud/tokens")
+                      bot.main = sb.cdp.get_active_tab()
+                      bot.shot("panel-开始")
+                      log("初始：", json.dumps(s0, ensure_ascii=False))
+                      st = dict(s0)
+                      start_total = total(st)
+
+                      # 1. 每日签到
+                      if st["canClaim"]:
+                          before = total(st)
+                          bot.click(r"Claim today", "Claim today's Cloud Tokens", 10)
+                          time.sleep(2.5)
+                          tip = bot.toast()
+                          s = bot.panel()
+                          if s:
+                              st = s
+                          got = round(total(st) - before, 2) if total(st) is not None and before is not None else None
+                          report.append(f"每日签到：{st['streak'] or '已点'}" + (f"，本次 +{got}" if got is not None else "")
+                                        + (f"（提示：{tip}）" if tip else ""))
+                          if st["canClaim"]:
+                              warn.append("签到按钮还在，可能没签上")
+                      else:
+                          report.append(f"每日签到：今天已签过（{st['streak'] or '—'}）")
+                      bot.shot("签到后")
+
+                      # 2. 续期
+                      spent = 0
+                      if ADD_TOKENS > 0 and (st["balance"] or 0) >= ADD_TOKENS:
+                          rt0, h0, bal0 = st["runtime"], hours(st["runtime"]), st["balance"]
+                          DLG = "[role=dialog], [role=alertdialog], [aria-modal=true], dialog[open]"
+                          if bot.click(r"^add runtime$", "Add runtime（页面）", 10):
+                              inp = ", ".join(x + " input" for x in DLG.split(", "))
+                              try:
+                                  sb.cdp.wait_for_element_visible(inp, timeout=STEP)
+                                  bot.fill(inp, str(ADD_TOKENS), "续期 Token 数")
+                                  bot.shot("续期弹窗")
+                                  if not bot.click(r"^add runtime$", "Add runtime（弹窗）", 10,
+                                                   ", ".join(x + " button" for x in DLG.split(", "))):
+                                      sb.cdp.press_keys(inp, "\n")
+                                  end = time.time() + STEP
+                                  while time.time() < end and bot.js(f"return !!document.querySelector({json.dumps(DLG)})"):
+                                      time.sleep(0.5)
+                                  if bot.js(f"return !!document.querySelector({json.dumps(DLG)})"):
+                                      warn.append("续期弹窗 30 秒没关")
+                                      bot.shot("续期弹窗卡住")
+                              except Exception:
+                                  warn.append("续期弹窗没出现")
+                          time.sleep(1.5)
+                          s = bot.panel()
+                          if s:
+                              st = s
+                          h1 = hours(st["runtime"])
+                          spent = max(0, bal0 - st["balance"]) if bal0 is not None and st["balance"] is not None else 0
+                          diff = round(h1 - h0) if h1 is not None and h0 is not None else None
+                          report.append(f"容器续期：{rt0 or '?'} → {st['runtime'] or '?'}"
+                                        + (f"（{'+' if diff >= 0 else ''}{diff} 小时）" if diff is not None else "")
+                                        + f"，用了 {spent:g} 个 Token")
+                          if not (diff and diff > 0):
+                              warn.append("剩余时间没增加")
+                          bot.shot("续期后")
+                      else:
+                          report.append(f"容器续期：Token 不够 {ADD_TOKENS} 个，跳过")
+
+                      # 3. Linkvertise  4. Cuty
+                      lv = bot.chain("lv", "Linkvertise", r"Earn with Linkvertise", LV_RULES, LV_MAX, st)
+                      cuty = bot.chain("cuty", "Cuty", r"Earn with Cuty", CUTY_RULES, CUTY_MAX, st)
+
+                      fin = bot.panel() or st
+                      bot.shot("panel-结束")
+                      end_total = total(fin)
+                      for c in (lv, cuty):
+                          gain = round(c["ok"] * c["rate"], 2) if c["rate"] is not None else None
+                          report.append(f"{c['label']}：本次成功 {c['ok']} 次" + (f"、失败 {c['fail']} 次" if c["fail"] else "")
+                                        + f"，今天 {c['end'] if c['end'] is not None else '?'}/{c['max']}"
+                                        + (f"，获得 {gain:g} 个" if gain is not None else "") + (f"（{c['note']}）" if c["note"] else ""))
+                      earned = round(end_total - start_total + spent, 2) if None not in (start_total, end_total) else None
+                      tg("\n".join([
+                          f"{'⚠️' if warn else '✅'} switched.cloud 每日任务（{start_time}）",
+                          f"账号：{USERNAME}",
+                          f"Cloud Tokens：{start_total} → {end_total}" + (f"，今天共获得 {earned:g} 个" if earned is not None else "")
+                          + (f"（续期花了 {spent:g} 个）" if spent else ""),
+                          *report,
+                          f"容器剩余：{fin['runtime'] or '?'}" + (f"，到期 {fin['until']}" if fin.get("until") else ""),
+                          f"网络：{net}",
+                          *(["注意：" + "；".join(warn)] if warn else []),
+                      ]))
+                  except Exception as e:
+                      bot.shot("error")
+                      tg(f"❌ switched.cloud 每日任务失败（{start_time}）\n账号：{USERNAME}\n原因：{str(e)[:300]}\n"
+                         + ("\n".join(report) + "\n" if report else "") + f"网络：{net}")
+                      raise SystemExit(1)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          python earn.py
 
       - name: 上传截图（只在 Actions 里看，不发 TG）
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: screenshots
-          path: bot/shots/
+          path: shots/
           if-no-files-found: ignore
           retention-days: 1
 
