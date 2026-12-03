@@ -636,7 +636,7 @@ jobs:
                   last = time.time()
                   hard = time.time() + STEP * 14
                   last_name, last_at = "", 0
-                  learned = set()          # 已经点过 Learn more 的广告
+                  learned = {}             # 每个广告点了几次 Learn more
                   cur_key, key_at = "", time.time()
                   final_at, grace, reloaded = 0, 0, False
                   while time.time() < hard and (time.time() - last < STEP or time.time() < grace):
@@ -666,7 +666,8 @@ jobs:
                               if re.search(r["wait"], txt, re.I):
                                   last = time.time()
                               continue
-                          if r.get("once_per_ad") and (cur_key.split("|")[1] or cur_key) in learned:
+                          ak = (cur_key.split("|") + [""])[1] or cur_key or "?"
+                          if r.get("per_ad") and learned.get(ak, 0) >= r["per_ad"]:
                               continue
                           if r.get("after_ad") and time.time() - key_at < r["after_ad"]:
                               continue
@@ -707,8 +708,9 @@ jobs:
                           if r.get("then"):
                               time.sleep(1)
                               self.click(r["then"][0], r["then"][1], 5)
-                          if r.get("once_per_ad"):
-                              learned.add(cur_key.split("|")[1] or cur_key)
+                          if r.get("per_ad"):
+                              learned[ak] = learned.get(ak, 0) + 1
+                              log(f"{tag} 这个广告第 {learned[ak]} 次点 {r['name']}")
                               time.sleep(2)
                               new = [t for t in self.tabs() if all(t is not b for b in before)]
                               if new:
@@ -721,7 +723,7 @@ jobs:
                                   self.use(ad)
                               else:
                                   time.sleep(r.get("stay", 15))
-                              grace = time.time() + 60               # 回来后最多再等 60 秒让 Complete 打勾、换下一个广告
+                              grace = time.time() + 45               # 回来后最多等 45 秒让下一个勾打上
                               self.shot(f"{tag}-广告页回来")
                           if r.get("final"):
                               final_at = time.time()
@@ -801,8 +803,8 @@ jobs:
               # 没有 Watch Ads、只给「Wait 59:31」时，一小时内过不去，直接跳过这条链（绝不点 2 Days Trial / Try for free）
               {"abort": r"\bWait\s+\d+:\d+", "unless": r"Watch Ads", "why": "Linkvertise 只给了「等 1 小时」选项，没有看广告，跳过"},
               {"re": r"^open here", "name": "Open here", "final": True},
-              # 看广告阶段（1/3、2/3、3/3）：每个广告点一次 Learn more，切到广告页停 15 秒再回来，等 Complete 打勾换下一个；有 Skip Ad 就点
-              {"re": r"^learn more$", "name": "Learn more", "once_per_ad": True, "stay": 15},
+              # 看广告阶段（1/3、2/3、3/3）：View → Complete → Done 每打一个勾就点一次 Learn more；点完切到广告页停 10 秒再回来；按钮在转圈就等；有 Skip Ad 就点
+              {"re": r"^learn more$", "name": "Learn more", "per_ad": 4, "stay": 10, "cooldown": 8, "enabled": True},
               {"re": r"^skip( ad)?$", "name": "Skip Ad", "sel": "button, a, [role=button], span, div", "after_ad": 3, "cooldown": 4},
               {"re": r"^watch ads", "name": "Watch Ads", "sel": "button, a, label, li, span, div, [role=radio], [role=button]",
                "then": (r"^continue$", "Continue")},
