@@ -21,8 +21,8 @@ jobs:
       SOCKS_PORT: "1080"
       STEP_TIMEOUT: "30"     # 每个动作卡住最多等几秒
       ADD_TOKENS: "1"        # 续期用几个 Token（1 个 = 1 天）
-      LV_TIMES: "10"
-      CUTY_TIMES: "2"
+      LV_TIMES: "5"         # 页面上 Linkvertise 每天 5 次（实际以页面显示为准）
+      CUTY_TIMES: "1"       # 页面上 Cuty 每天 1 次
       TOTAL_MINUTES: "90"    # 整个脚本最多跑多久，到点不再开新一轮广告（要比 timeout-minutes 小，留时间发 TG 报告）
       CUTY_CF_SECONDS: "60"  # Cuty 的 CF 等待 + 点击最多几秒，过不了就跳过这次
       CUTY_RUN_SECONDS: "180" # Cuty 每一次最多跑几秒
@@ -225,7 +225,7 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
           cat > earn.py <<'PY'
-          # switched.cloud 每日：登录 → 签到 → 续期 → Linkvertise ×10 → Cuty ×2 → TG
+          # switched.cloud 每日：登录 → 签到 → 续期（panel.switched.cloud）→ Linkvertise / Cuty（accounts.zaleris.com/tokens）→ TG
           # SeleniumBase UC + CDP 模式，必须走本地代理；CF 先等自动打勾，不行真鼠标点一次，再不行刷新重试一次
           import os, re, json, time, datetime, itertools, requests
           from seleniumbase import SB
@@ -238,8 +238,8 @@ jobs:
           PROXY_URL = os.environ.get("PROXY_URL", "socks5://127.0.0.1:1080")
           PROXY_NOTE = os.environ.get("PROXY_NOTE", "")
           STEP = int(os.environ.get("STEP_TIMEOUT", "30"))          # 每个动作卡住最多等几秒
-          LV_MAX = int(os.environ.get("LV_TIMES", "10"))
-          CUTY_MAX = int(os.environ.get("CUTY_TIMES", "2"))
+          LV_MAX = int(os.environ.get("LV_TIMES", "5"))
+          CUTY_MAX = int(os.environ.get("CUTY_TIMES", "1"))
           ADD_TOKENS = int(os.environ.get("ADD_TOKENS", "1"))
           DEADLINE = time.time() + int(os.environ.get("TOTAL_MINUTES", "80")) * 60
           CUTY_CF_MAX = int(os.environ.get("CUTY_CF_SECONDS", "60"))     # Cuty 的 CF 等待 + 点击最多几秒，过不了就跳过
@@ -249,6 +249,14 @@ jobs:
           LOGIN_URL = "https://accounts.zaleris.com/login"
           PANEL_URL = "https://panel.switched.cloud/tokens"
           PANEL_HOST = "panel.switched.cloud"
+          EARN_URL = "https://accounts.zaleris.com/tokens"       # 看广告领 Token 的新页面（签到、续期还在 PANEL_URL）
+          EARN_PATH = "zaleris.com/tokens"
+
+
+          def is_home(u):
+              """广告做完跳回来的页面：新的 zaleris tokens 页，或旧的容器页"""
+              u = u or ""
+              return EARN_PATH in u or PANEL_HOST in u
 
           os.makedirs("shots", exist_ok=True)
           _shot = itertools.count(1)
@@ -489,7 +497,7 @@ jobs:
           const m = re => t.match(re);
           const chain = name => {
             const r = m(new RegExp(name + '[\\s\\S]{0,200}?(\\d+)\\s*of\\s*(\\d+)\\s*today', 'i'));
-            const rate = m(new RegExp(name + '\\s*\\n?\\s*Pays\\s*([\\d.]+)', 'i'));
+            const rate = m(new RegExp(name + '\\s*\\n?\\s*(?:Pays\\s*)?([\\d.]+)\\s*(?:tokens?|Cloud)', 'i'));
             return {done: r ? +r[1] : null, max: r ? +r[2] : null, rate: rate ? num(rate[1]) : null};
           };
           const bal = m(/Balance\s*\n?\s*([\d.,]+)\s*Cloud Tokens?/i) || m(/([\d.,]+)\s*Cloud Tokens?/i);
@@ -511,6 +519,24 @@ jobs:
                           return s
                       time.sleep(1)
                   return self.state()
+
+              def earn(self):
+                  """打开 accounts.zaleris.com/tokens，读 Linkvertise / Cuty 今天的次数和单价（只返回 lv、cuty，不覆盖余额）"""
+                  self.use(self.main)
+                  self.goto(EARN_URL)
+                  end = time.time() + STEP
+                  s = None
+                  while time.time() < end:
+                      if "/login" in self.url():
+                          log("tokens 页跳到了登录页")
+                          break
+                      s = self.state()
+                      if s and s["lv"]["done"] is not None and s["cuty"]["done"] is not None:
+                          break
+                      time.sleep(1)
+                  if not s:
+                      return None
+                  return {"lv": s["lv"], "cuty": s["cuty"]}
 
               def toast(self):
                   return (self.js("""return [...document.querySelectorAll('[data-sonner-toast],[role=status],[role=alert],.toast,[class*="toast"]')]
@@ -617,7 +643,7 @@ jobs:
                           self.use(new[-1])
                           time.sleep(2)
                           return True
-                      if PANEL_HOST not in self.url():   # 本页直接跳走了
+                      if not is_home(self.url()):   # 本页直接跳走了
                           return True
                       time.sleep(0.5)
                   log(name + "：30 秒内没弹出新页面")
@@ -627,7 +653,7 @@ jobs:
                   """有没有某个标签页（主页以外）回到了容器页"""
                   for t in self.tabs():
                       try:
-                          if t is not self.main and PANEL_HOST in (getattr(getattr(t, "target", None), "url", "") or ""):
+                          if t is not self.main and is_home(getattr(getattr(t, "target", None), "url", "") or ""):
                               return True
                       except Exception:
                           pass
@@ -647,7 +673,7 @@ jobs:
                       if t is self.main or t is keep:
                           continue
                       try:
-                          if PANEL_HOST in (getattr(getattr(t, "target", None), "url", "") or ""):
+                          if is_home(getattr(getattr(t, "target", None), "url", "") or ""):
                               continue
                           self.use(t)
                           self.cdp.close_active_tab()
@@ -676,7 +702,7 @@ jobs:
                   cur_key, key_at = "", time.time()
                   final_at, grace, reloaded = 0, 0, False
                   while time.time() < hard and (time.time() - last < STEP or time.time() < grace):
-                      if self.panel_tab_open() or PANEL_HOST in self.url():
+                      if self.panel_tab_open() or is_home(self.url()):
                           log(f"{tag}：已回到容器页")
                           time.sleep(3)
                           return True
@@ -808,11 +834,11 @@ jobs:
                           self.close_extras()
                           break
                       self.close_extras()
-                      s = self.panel()
+                      s = self.earn()
                       now = s and s[key]["done"]
                       if now is not None and now <= res["end"]:
                           time.sleep(5)                      # 积分可能晚几秒到账，再看一次
-                          s = self.panel() or s
+                          s = self.earn() or s
                           now = s and s[key]["done"]
                       if now is not None and now > res["end"]:
                           res["ok"] += now - res["end"]
@@ -980,7 +1006,12 @@ jobs:
                       else:
                           report.append(f"容器续期：Token 不够 {ADD_TOKENS} 个，跳过")
 
-                      # 3. Linkvertise  4. Cuty
+                      # 3. Linkvertise  4. Cuty（都在 accounts.zaleris.com/tokens 上）
+                      e0 = bot.earn()
+                      bot.shot("tokens-开始")
+                      log("tokens 页：", json.dumps(e0, ensure_ascii=False))
+                      if e0:
+                          st.update(e0)
                       lv = bot.chain("lv", "Linkvertise", r"Earn with Linkvertise", LV_RULES, LV_MAX, st,
                                      deadline=DEADLINE - CUTY_RESERVE)
                       cuty = bot.chain("cuty", "Cuty", r"Earn with Cuty", CUTY_RULES, CUTY_MAX, st,
