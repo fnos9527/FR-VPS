@@ -500,8 +500,8 @@ jobs:
             const rate = m(new RegExp(name + '\\s*\\n?\\s*(?:Pays\\s*)?([\\d.]+)\\s*(?:tokens?|Cloud)', 'i'));
             return {done: r ? +r[1] : null, max: r ? +r[2] : null, rate: rate ? num(rate[1]) : null};
           };
-          const bal = m(/Balance\s*\n?\s*([\d.,]+)\s*Cloud Tokens?/i) || m(/([\d.,]+)\s*Cloud Tokens?/i);
-          const frac = m(/([\d.]+)\s*of a Cloud Token saved/i);
+          const bal = m(/Balance\s*\n?\s*([\d.,]+)\s*(?:Cloud\s+)?Tokens?/i) || m(/([\d.,]+)\s*(?:Cloud\s+)?Tokens?/i);
+          const frac = m(/([\d.]+)\s*of a (?:Cloud\s+)?Token saved/i);
           const streak = m(/Daily streak\s*\n?\s*(Day\s*\d+[^\n]*)/i);
           const rt = m(/Runtime\s*\n?\s*((?:\d+\s*(?:days?|hours?|minutes?)\s*)+)/i);
           const until = m(/lasts until\s*([^.\n]+)/i);
