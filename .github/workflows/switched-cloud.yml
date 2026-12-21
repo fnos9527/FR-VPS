@@ -227,7 +227,7 @@ jobs:
           cat > earn.py <<'PY'
           # switched.cloud 每日：登录 → 签到 → 续期（panel.switched.cloud）→ Linkvertise / Cuty（accounts.zaleris.com/tokens）→ TG
           # SeleniumBase UC + CDP 模式，必须走本地代理；CF 先等自动打勾，不行真鼠标点一次，再不行刷新重试一次
-          import os, re, json, time, datetime, itertools, requests
+          import os, re, json, time, signal, datetime, itertools, requests
           from seleniumbase import SB
 
           USERNAME = os.environ.get("ZALERIS_USERNAME", "")
@@ -281,6 +281,21 @@ jobs:
                       print("TG 发送失败:", e)
 
 
+          def _call_with_timeout(secs, fn):
+              """给底层 CDP 同步调用兜底超时，防止页面卡死导致整个工作流挂起"""
+              if not hasattr(signal, "SIGALRM"):
+                  return fn()
+              def _on_alarm(signum, frame):
+                  raise TimeoutError(f"CDP 调用超时（{secs}s）")
+              old = signal.signal(signal.SIGALRM, _on_alarm)
+              signal.alarm(secs)
+              try:
+                  return fn()
+              finally:
+                  signal.alarm(0)
+                  signal.signal(signal.SIGALRM, old)
+
+
           class Bot:
               def __init__(self, sb):
                   self.sb = sb
@@ -291,20 +306,20 @@ jobs:
               def js(self, body):
                   """执行 JS。整段包成 IIFE，最后一行是 })()，避开 SeleniumBase 删 return 的坑"""
                   try:
-                      return self.cdp.evaluate("(() => {\n" + body + "\n})()")
+                      return _call_with_timeout(15, lambda: self.cdp.evaluate("(() => {\n" + body + "\n})()"))
                   except Exception as e:
                       log("JS 出错：", str(e)[:150])
                       return None
 
               def shot(self, name):
                   try:
-                      self.cdp.save_screenshot(f"{next(_shot):03d}-{name}.png", folder="shots")
+                      _call_with_timeout(10, lambda: self.cdp.save_screenshot(f"{next(_shot):03d}-{name}.png", folder="shots"))
                   except Exception:
                       pass
 
               def url(self):
                   try:
-                      return self.cdp.get_current_url() or ""
+                      return _call_with_timeout(10, lambda: self.cdp.get_current_url()) or ""
                   except Exception:
                       return ""
 
@@ -313,7 +328,7 @@ jobs:
 
               def goto(self, url):
                   try:
-                      self.cdp.open(url)
+                      _call_with_timeout(STEP, lambda: self.cdp.open(url))
                   except Exception as e:
                       log("打开页面出错：", str(e)[:120])
                   time.sleep(2)
@@ -612,13 +627,13 @@ jobs:
               # ---------- 标签页 ----------
               def tabs(self):
                   try:
-                      return list(self.cdp.get_tabs())
+                      return list(_call_with_timeout(10, lambda: self.cdp.get_tabs()))
                   except Exception:
                       return []
 
               def use(self, tab):
                   try:
-                      self.cdp.switch_to_tab(tab)
+                      _call_with_timeout(10, lambda: self.cdp.switch_to_tab(tab))
                   except Exception as e:
                       log("切换标签页出错：", str(e)[:100])
 
@@ -881,7 +896,7 @@ jobs:
           ]
           CUTY_RULES = [
               {"re": r"^go\b", "name": "Go", "final": True},
-              {"re": r"i am not a robot", "name": "I am not a robot", "cf": True, "enabled": True},
+              {"re": r"i am not a robot", "name": "I am not a robot", "cf": True, "enabled": True, "max_clicks": 3},
               {"re": r"^continue$", "name": "Continue", "enabled": True, "max_clicks": 4},
               {"wait": r"\d+\s*Seconds|Please wait"},
           ]
